@@ -333,9 +333,14 @@ class SPACE(ModelInterface[ModelHypers]):
                     return_dict[output_name], axis="samples", selection=selected_atoms
                 )
             if outputs[output_name].sample_kind == "system":
-                return_dict[output_name] = metatensor.torch.sum_over_samples(
-                    return_dict[output_name], ["atom"]
-                )
+                if selected_atoms is None and all(len(s) > 0 for s in systems):
+                    return_dict[output_name] = _sum_over_atoms(
+                        return_dict[output_name], len(systems)
+                    )
+                else:
+                    return_dict[output_name] = metatensor.torch.sum_over_samples(
+                        return_dict[output_name], ["atom"]
+                    )
             if len(outputs[output_name].explicit_gradients) == 0:
                 continue
             original_block = return_dict[output_name].block()
@@ -644,6 +649,33 @@ class SPACE(ModelInterface[ModelHypers]):
         return common_upgrade_checkpoint(
             checkpoint, version, cls.__checkpoint_version__, "model", checkpoints
         )
+
+
+def _sum_over_atoms(tensor_map: TensorMap, n_systems: int) -> TensorMap:
+    """``sum_over_samples(tensor_map, ["atom"])`` for samples covering every atom of
+    ``n_systems`` non-empty systems, without the device synchronization of finding
+    the unique systems."""
+    blocks: List[TensorBlock] = []
+    for block in tensor_map.blocks():
+        values = block.values
+        summed = torch.zeros(
+            (n_systems,) + values.shape[1:], device=values.device, dtype=values.dtype
+        )
+        summed.index_add_(0, block.samples.column("system"), values)
+        blocks.append(
+            TensorBlock(
+                values=summed,
+                samples=Labels(
+                    names=["system"],
+                    values=torch.arange(
+                        n_systems, device=values.device, dtype=torch.int32
+                    ).unsqueeze(1),
+                ),
+                components=block.components,
+                properties=block.properties,
+            )
+        )
+    return TensorMap(keys=tensor_map.keys, blocks=blocks)
 
 
 def _to_cartesian_rank_2(tensor_map: TensorMap, W: torch.Tensor) -> TensorMap:
