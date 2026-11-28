@@ -5,7 +5,11 @@ import torch
 from ..modules.adaptive_cutoff import get_adaptive_cutoffs
 from ..modules.cutoff_function import cutoff_func
 from ..modules.precomputations import get_cartesian_vectors
-from ..modules.tensor_product import couple_features_all, uncouple_features_all
+from ..modules.tensor_product import (
+    couple_features_all,
+    tensor_product,
+    uncouple_features_all,
+)
 from .message import Density, EdgeIndex, EquivariantMessage, GroupSpec
 from .radial import RadialTable, build_radial_table
 
@@ -137,20 +141,23 @@ class FastSPACE(torch.nn.Module):
             a = self.radial_offsets[l]
             Q = R[:, a : a + bm.k_max_l[l]] * linear(center_embedding)[neighbors]
             density = Density.apply(index, sh[:, l * l : (l + 1) ** 2], Q)
-            features.append(mp.linear_out[l](density * mp.message_scaling))
+            features.append(_linear(mp.linear_out[l], density * mp.message_scaling))
         features[0] = features[0] + element_embedding
 
         features = uncouple_features_all(
             features, bm.k_max_l, U_dict, bm.l_max, bm.padded_l_list
         )
-        features = self.node_update(bm.cg_iterator, features, None, None, U_dict)
+        passers = list(bm.equivariant_message_passers)
+        next_passers = passers + [None]
+        features, h = self.node_update(
+            bm.cg_iterator, features, None, None, next_passers[0]
+        )
 
         B = self.angular_factors(sh)
         for layer, (mp, cg) in enumerate(
-            zip(bm.equivariant_message_passers, bm.generalized_cg_iterators), start=1
+            zip(passers, bm.generalized_cg_iterators), start=1
         ):
             R = RadialTable.apply(x, s, self.radial_tables[layer])
-            h = mp.linear_in(mp.rmsnorm(features), U_dict)
             pooled = EquivariantMessage.apply(
                 self.groups,
                 index,
@@ -160,7 +167,9 @@ class FastSPACE(torch.nn.Module):
                 *B,
                 *h,
             )
-            features = self.node_update(cg, features, mp, list(pooled), U_dict)
+            features, h = self.node_update(
+                cg, features, mp, list(pooled), next_passers[layer]
+            )
 
         features = couple_features_all(features, U_dict, bm.l_max, bm.padded_l_list)
         return self._heads(features)
@@ -185,15 +194,44 @@ class FastSPACE(torch.nn.Module):
         return return_dict
 
 
-def _node_update(cg, features, mp, pooled: Optional[List[torch.Tensor]], U_dict):
-    """Per-atom part of a layer: residual message update, then the CG iterations."""
+def _linear(layer, x: torch.Tensor) -> torch.Tensor:
+    """``Linear`` as a single GEMM over all leading dimensions."""
+    weight = layer.linear_layer.weight
+    n_rows = x.numel() // x.shape[-1] if x.shape[-1] > 0 else 0
+    out = x.reshape(n_rows, x.shape[-1]) @ weight.T
+    return out.reshape(x.shape[:-1] + (weight.shape[0],)) * layer.n_feat_in ** (-0.5)
+
+
+def _linear_list(linear_list, features: List[torch.Tensor]) -> List[torch.Tensor]:
+    return [_linear(lin, f) for lin, f in zip(linear_list.linears, features, strict=True)]
+
+
+def _cg_iteration(iteration, features: List[torch.Tensor]) -> List[torch.Tensor]:
+    h = _linear_list(iteration.linear_in, iteration.rmsnorm(features))
+    h = _linear_list(iteration.linear_out, tensor_product(h, h))
+    return [f + o for f, o in zip(features, h, strict=True)]
+
+
+def _node_update(cg, features, mp, pooled: Optional[List[torch.Tensor]], next_mp):
+    """Per-atom part of a layer: residual message update, the CG iterations, and the
+    normalized, linearly transformed input of the next message-passing layer."""
     if pooled is not None:
-        out = mp.linear_out(pooled, U_dict)
+        out = _linear_list(mp.linear_out, pooled)
         features = [fi + fo for fi, fo in zip(features, out, strict=True)]
-    return cg(features, U_dict)
+    for iteration in cg.cg_iterations:
+        features = _cg_iteration(iteration, features)
+    h = None
+    if next_mp is not None:
+        h = _linear_list(next_mp.linear_in, next_mp.rmsnorm(features))
+    return features, h
 
 
 def make_fast(model, n_u: int = 512, n_s: int = 32, compile: bool = False):
-    """Switch a trained SPACE model to the fast inference path, in place."""
+    """Switch a trained SPACE model to the fast inference path, in place.
+
+    The parameters are frozen: only gradients with respect to positions (and cell)
+    are needed for forces and stresses.
+    """
+    model.requires_grad_(False)
     model.module = FastSPACE(model.module.module, n_u, n_s, compile)
     return model
