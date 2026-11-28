@@ -2,8 +2,10 @@ from typing import Dict, List, Optional
 
 import torch
 
-from ..modules.adaptive_cutoff import get_adaptive_cutoffs
-from ..modules.cutoff_function import cutoff_func
+from ..modules.adaptive_cutoff import (
+    DEFAULT_MIN_PROBE_CUTOFF,
+    get_gaussian_cutoff_weights,
+)
 from ..modules.precomputations import get_cartesian_vectors
 from ..modules.tensor_product import (
     couple_features_all,
@@ -28,8 +30,12 @@ class FastSPACE(torch.nn.Module):
         super().__init__()
         self.base = base_model
         self.node_update = _node_update
+        self.pair_geometry = _pair_geometry
+        self.edge_features = _edge_features
         if compile:
             self.node_update = torch.compile(_node_update, dynamic=False)
+            self.pair_geometry = torch.compile(_pair_geometry, dynamic=True)
+            self.edge_features = torch.compile(_edge_features, dynamic=True)
         dtype = next(base_model.parameters()).dtype
         k_max_l = base_model.k_max_l
         l_max = base_model.l_max
@@ -62,44 +68,33 @@ class FastSPACE(torch.nn.Module):
         pc = self.base.precomputer
         centers = batch["center_indices"]
         neighbors = batch["neighbor_indices"]
-        vectors = get_cartesian_vectors(
+        vectors, r, pair_cutoffs = self.pair_geometry(
             batch["positions"],
             batch["cells"],
             batch["cell_shifts"],
             centers,
             neighbors,
             batch["structure_pairs"],
+            len(batch["positions"]),
+            pc.num_neighbors_adaptive,
+            pc.r_cut,
+            pc.cutoff_width,
         )
-        r = torch.sqrt((vectors**2).sum(dim=-1))
-        if pc.num_neighbors_adaptive is not None:
-            atomic_cutoffs = get_adaptive_cutoffs(
-                centers,
-                r,
-                pc.num_neighbors_adaptive,
-                len(batch["positions"]),
-                pc.r_cut,
-                cutoff_width=pc.cutoff_width,
-            )
-            pair_cutoffs = (atomic_cutoffs[centers] + atomic_cutoffs[neighbors]) / 2.0
-            keep = torch.nonzero(r <= pair_cutoffs).squeeze(1)
-        else:
-            pair_cutoffs = pc.r_cut * torch.ones_like(r)
-            keep = torch.arange(len(r), device=r.device)
+        keep = torch.nonzero(r <= pair_cutoffs).squeeze(1)
         keep = keep[torch.argsort(centers[keep], stable=True)]
         centers = centers[keep]
         neighbors = neighbors[keep]
-        vectors = vectors[keep]
-        r = r[keep]
-        pair_cutoffs = pair_cutoffs[keep]
 
-        sh = pc.spherical_harmonics(vectors) * (4.0 * torch.pi) ** 0.5
         species = batch["species"]
-        x = r / (
-            0.1
-            + torch.exp(pc.lengthscales[species[centers]])
-            + torch.exp(pc.lengthscales[species[neighbors]])
+        sh, x, s = self.edge_features(
+            pc.spherical_harmonics,
+            vectors[keep],
+            r[keep],
+            pair_cutoffs[keep],
+            pc.lengthscales[species[centers]],
+            pc.lengthscales[species[neighbors]],
+            pc.cutoff_width,
         )
-        s = cutoff_func(r, pair_cutoffs, pc.cutoff_width)
         index = EdgeIndex(centers, neighbors, len(batch["positions"]))
         return index, sh, x, s
 
@@ -192,6 +187,61 @@ class FastSPACE(torch.nn.Module):
         for name, f in llf.items():
             return_dict[f"{name}__llf"] = {l: t for l, t in enumerate(f)}  # noqa: E741
         return return_dict
+
+
+def _cutoff(values, cutoff, width: float):
+    """``cutoff_func`` without boolean-mask assignment, which ``torch.compile`` can
+    fuse."""
+    scaled = (values - (cutoff - width)) / width
+    active = (scaled > 0.0) & (scaled < 1.0)
+    safe = torch.where(active, scaled, 0.5)
+    f = 0.5 * (1 + torch.tanh(1 / torch.tan(torch.pi * safe)))
+    return torch.where(active, f, (scaled <= 0.0).to(values.dtype))
+
+
+def _pair_geometry(
+    positions,
+    cells,
+    cell_shifts,
+    centers,
+    neighbors,
+    structure_pairs,
+    n_atoms: int,
+    num_neighbors_adaptive: Optional[float],
+    r_cut: float,
+    width: float,
+):
+    """Pair vectors, distances, and (adaptive) pair cutoffs, as in ``Precomputer``."""
+    vectors = get_cartesian_vectors(
+        positions, cells, cell_shifts, centers, neighbors, structure_pairs
+    )
+    r = torch.sqrt((vectors**2).sum(dim=-1))
+    if num_neighbors_adaptive is None:
+        return vectors, r, r_cut * torch.ones_like(r)
+
+    probe_cutoffs = torch.arange(
+        DEFAULT_MIN_PROBE_CUTOFF, r_cut, width / 4.0, device=r.device, dtype=r.dtype
+    )
+    weights = _cutoff(r.unsqueeze(0), probe_cutoffs.unsqueeze(1), width)
+    effective_num_neighbors = torch.zeros(
+        (len(probe_cutoffs), n_atoms), device=r.device, dtype=r.dtype
+    ).index_add_(1, centers, weights)
+    cutoff_weights = get_gaussian_cutoff_weights(
+        effective_num_neighbors.T, num_neighbors_adaptive
+    )
+    atomic_cutoffs = probe_cutoffs @ cutoff_weights.T
+    pair_cutoffs = (atomic_cutoffs[centers] + atomic_cutoffs[neighbors]) / 2.0
+    return vectors, r, pair_cutoffs
+
+
+def _edge_features(
+    spherical_harmonics, vectors, r, pair_cutoffs, lengthscale_c, lengthscale_n, width
+):
+    """Spherical harmonics, scaled distances x and cutoff values s of the edges."""
+    sh = spherical_harmonics(vectors) * (4.0 * torch.pi) ** 0.5
+    x = r / (0.1 + torch.exp(lengthscale_c) + torch.exp(lengthscale_n))
+    s = _cutoff(r, pair_cutoffs, width)
+    return sh, x, s
 
 
 def _linear(layer, x: torch.Tensor) -> torch.Tensor:
