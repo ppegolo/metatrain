@@ -31,6 +31,13 @@ class EdgeIndex:
         self.n_atoms = n_atoms
         self.segments = _segments(centers, n_atoms)
 
+    @classmethod
+    def from_segments(cls, centers, neighbors, segments, n_atoms: int) -> "EdgeIndex":
+        index = cls.__new__(cls)
+        index.centers, index.neighbors = centers, neighbors
+        index.segments, index.n_atoms = segments, n_atoms
+        return index
+
 
 def _segments(index: torch.Tensor, n: int) -> torch.Tensor:
     """Start of each atom's edges in the sorted ``index``; searchsorted, unlike

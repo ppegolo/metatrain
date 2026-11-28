@@ -1,4 +1,5 @@
-from typing import Dict, List, Optional
+import math
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
@@ -30,9 +31,12 @@ class FastSPACE(torch.nn.Module):
         n_u: int = 512,
         n_s: int = 32,
         compile: bool = False,
+        cuda_graphs: bool = False,
     ) -> None:
         super().__init__()
         self.base = base_model
+        self.cuda_graphs = cuda_graphs
+        self.graphs: Dict[Tuple[int, int], Tuple[Any, List[Tuple[str, int]]]] = {}
         self.node_update = _node_update
         self.pair_geometry = _pair_geometry
         self.edge_features = _edge_features
@@ -132,12 +136,59 @@ class FastSPACE(torch.nn.Module):
             k: U.to(device=device, dtype=dtype) for k, U in bm.U_dict.items()
         }
         index, sh, x, s = self.precompute(batch)
+        if self.cuda_graphs:
+            return self._graphed_outputs(batch["species"], index, sh, x, s)
+        return self._outputs(batch["species"], index, sh, x, s)
+
+    def _graphed_outputs(self, species, index: EdgeIndex, sh, x, s):
+        """``_outputs`` replayed from a CUDA graph, with the edges padded to a size
+        bucket. Padding edges have x = s = 0, where the radial table vanishes, and lie
+        after the last atom's segment."""
+        n_atoms, n_edges = len(species), len(x)
+        padded = 64 * math.ceil(2 ** (math.ceil(16 * math.log2(n_edges)) / 16) / 64)
+        pad = padded - n_edges
+        args = (
+            torch.cat([x, x.new_zeros(pad)]),
+            torch.cat([s, s.new_zeros(pad)]),
+            torch.cat([sh, sh.new_zeros(pad, sh.shape[1])]),
+            torch.cat([index.centers, index.centers.new_zeros(pad)]),
+            torch.cat([index.neighbors, index.neighbors.new_zeros(pad)]),
+            index.segments,
+            species,
+        )
+        key = (n_atoms, padded)
+        if key not in self.graphs:
+            output_keys: List[Tuple[str, int]] = []
+
+            def flat_outputs(x, s, sh, centers, neighbors, segments, species):
+                edges = EdgeIndex.from_segments(centers, neighbors, segments, n_atoms)
+                outputs = self._outputs(species, edges, sh, x, s)
+                output_keys[:] = [(n, l) for n, d in outputs.items() for l in d]  # noqa: E741
+                return tuple(outputs[n][l] for n, l in output_keys)  # noqa: E741
+
+            samples = tuple(
+                a.detach().requires_grad_(a.requires_grad) for a in args
+            )
+            graphed = torch.cuda.make_graphed_callables(
+                flat_outputs, samples, allow_unused_input=True
+            )
+            self.graphs[key] = (graphed, output_keys)
+
+        graphed, output_keys = self.graphs[key]
+        result: Dict[str, Dict[int, torch.Tensor]] = {}
+        for (name, l), tensor in zip(output_keys, graphed(*args)):  # noqa: E741
+            result.setdefault(name, {})[l] = tensor
+        return result
+
+    def _outputs(self, species, index: EdgeIndex, sh, x, s):
+        bm = self.base
+        U_dict = bm.U_dict
         sh = sh * bm.initial_scaling
 
         # first, invariant, message passing layer
         mp = bm.invariant_message_passer
         element_embedding = bm.center_embedder(
-            bm.species_to_species_index[batch["species"]]
+            bm.species_to_species_index[species]
         ).unsqueeze(1)
         center_embedding = mp.rmsnorm(element_embedding).squeeze(1)
         features = []
@@ -292,6 +343,7 @@ def make_fast(
     n_u: int = 512,
     n_s: int = 32,
     compile: bool = False,
+    cuda_graphs: bool = False,
 ):
     """Switch a trained SPACE model to the fast inference path, in place.
 
@@ -299,5 +351,5 @@ def make_fast(
     are needed for forces and stresses.
     """
     model.requires_grad_(False)
-    model.module = FastSPACE(model.module.module, n_u, n_s, compile)
+    model.module = FastSPACE(model.module.module, n_u, n_s, compile, cuda_graphs)
     return model
