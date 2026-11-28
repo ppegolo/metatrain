@@ -204,7 +204,8 @@ class EquivariantMessage(torch.autograd.Function):
         h = tensors[n_B:]
         E = R.shape[0]
 
-        grad_R = torch.zeros_like(R)
+        # every column of R belongs to exactly one group and l, and is written once
+        grad_R = torch.empty_like(R)
         grad_B = {key: torch.zeros_like(B) for key, B in B_dict.items()}
         grad_h = []
         for group, h_g, G in zip(groups, h, grad_outputs):
