@@ -92,9 +92,13 @@ def tensor_product(
     """
     new_uncoupled_features = []
     for u1, u2 in zip(uncoupled_features_1, uncoupled_features_2, strict=True):
-        new_uncoupled_features.append(
-            torch.einsum("...ijf,...jkf->...ikf", u1, u2) / math.sqrt(u1.shape[-2])
-        )
+        # the matrices are at most a few rows wide, so an explicit sum over the
+        # contracted index is much faster than a batched matmul over channels
+        d = u1.shape[-2]
+        product = u1[..., :, 0:1, :] * u2[..., 0:1, :, :]
+        for j in range(1, d):
+            product = product + u1[..., :, j : j + 1, :] * u2[..., j : j + 1, :, :]
+        new_uncoupled_features.append(product / math.sqrt(d))
     return new_uncoupled_features
 
 
