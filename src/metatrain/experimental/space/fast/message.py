@@ -33,9 +33,10 @@ class EdgeIndex:
 
 
 def _segments(index: torch.Tensor, n: int) -> torch.Tensor:
-    segments = torch.zeros(n + 1, device=index.device, dtype=torch.int32)
-    segments[1:] = torch.cumsum(torch.bincount(index, minlength=n), 0)
-    return segments
+    """Start of each atom's edges in the sorted ``index``; searchsorted, unlike
+    bincount, does not synchronize with the device."""
+    atoms = torch.arange(n + 1, device=index.device, dtype=index.dtype)
+    return torch.searchsorted(index, atoms).to(torch.int32)
 
 
 @triton.jit

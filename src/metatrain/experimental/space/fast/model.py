@@ -67,6 +67,9 @@ class FastSPACE(torch.nn.Module):
                 )
             )
         self.B_keys = sorted(set(base_model.padded_l_list))
+        self.message_scalings = [
+            float(mp.message_scaling) for mp in base_model.equivariant_message_passers
+        ]
 
     def _apply(self, fn, recurse=True):
         self.radial_tables = [fn(t) for t in self.radial_tables]
@@ -162,7 +165,7 @@ class FastSPACE(torch.nn.Module):
             pooled = EquivariantMessage.apply(
                 self.groups,
                 index,
-                float(mp.message_scaling),
+                self.message_scalings[layer - 1],
                 self.radial_tables[layer],
                 x,
                 s,
