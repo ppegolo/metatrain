@@ -39,6 +39,10 @@ class FastSPACE(torch.nn.Module):
         dtype = next(base_model.parameters()).dtype
         k_max_l = base_model.k_max_l
         l_max = base_model.l_max
+        if l_max > 3:
+            raise ValueError(
+                f"the fast SPACE kernels support l_max <= 3, this model has {l_max}"
+            )
         table = build_radial_table(base_model, n_u, n_s).to(dtype)
         self.radial_tables = [
             t.contiguous() for t in torch.split(table, sum(k_max_l), dim=-1)
