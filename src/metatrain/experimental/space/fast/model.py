@@ -5,11 +5,8 @@ import torch
 from ..modules.adaptive_cutoff import get_adaptive_cutoffs
 from ..modules.cutoff_function import cutoff_func
 from ..modules.precomputations import get_cartesian_vectors
-from ..modules.tensor_product import (
-    couple_features_all,
-    tensor_product,
-    uncouple_features_all,
-)
+from ..modules.tensor_product import couple_features_all, uncouple_features_all
+from .message import Density, EdgeIndex, EquivariantMessage, GroupSpec
 from .radial import RadialTable, build_radial_table
 
 
@@ -17,26 +14,40 @@ class FastSPACE(torch.nn.Module):
     """Inference-only replacement for the SPACE ``BaseModel``.
 
     The radial MLPs are replaced by a bicubic table in (x, s), where x is the scaled
-    distance and s the cutoff function value, which are their only two inputs.
+    distance and s the cutoff function value, which are their only two inputs. Message
+    passing uses fused Triton kernels over center-sorted edges.
     """
 
     def __init__(self, base_model, n_u: int = 512, n_s: int = 32) -> None:
         super().__init__()
         self.base = base_model
         dtype = next(base_model.parameters()).dtype
-        self.register_buffer(
-            "radial_table", build_radial_table(base_model, n_u, n_s).to(dtype)
-        )
-        # channel slices of the table, per message-passing layer and l
         k_max_l = base_model.k_max_l
-        width = sum(k_max_l)
-        self.radial_slices = [
-            [
-                (layer * width + sum(k_max_l[:l]), layer * width + sum(k_max_l[: l + 1]))
-                for l in range(len(k_max_l))  # noqa: E741
-            ]
-            for layer in range(base_model.num_gnn_layers)
+        l_max = base_model.l_max
+        table = build_radial_table(base_model, n_u, n_s).to(dtype)
+        self.radial_tables = [
+            t.contiguous() for t in torch.split(table, sum(k_max_l), dim=-1)
         ]
+        self.radial_offsets = [sum(k_max_l[:l]) for l in range(l_max + 1)]  # noqa: E741
+
+        self.groups = []
+        for g in range(l_max + 1):
+            lower = k_max_l[g + 1] if g < l_max else 0
+            padded_l = base_model.padded_l_list[g]
+            self.groups.append(
+                GroupSpec(
+                    d=padded_l + 1,
+                    L=g + 1,
+                    K=k_max_l[g] - lower,
+                    r_offsets=[self.radial_offsets[l] + lower for l in range(g + 1)],  # noqa: E741
+                    padded_l=padded_l,
+                )
+            )
+        self.B_keys = sorted(set(base_model.padded_l_list))
+
+    def _apply(self, fn, recurse=True):
+        self.radial_tables = [fn(t) for t in self.radial_tables]
+        return super()._apply(fn, recurse)
 
     def precompute(self, batch: Dict[str, torch.Tensor]):
         pc = self.base.precomputer
@@ -61,18 +72,18 @@ class FastSPACE(torch.nn.Module):
                 cutoff_width=pc.cutoff_width,
             )
             pair_cutoffs = (atomic_cutoffs[centers] + atomic_cutoffs[neighbors]) / 2.0
-            mask = r <= pair_cutoffs
-            pair_cutoffs = pair_cutoffs[mask]
-            centers = centers[mask]
-            neighbors = neighbors[mask]
-            vectors = vectors[mask]
-            r = r[mask]
+            keep = torch.nonzero(r <= pair_cutoffs).squeeze(1)
         else:
             pair_cutoffs = pc.r_cut * torch.ones_like(r)
+            keep = torch.arange(len(r), device=r.device)
+        keep = keep[torch.argsort(centers[keep], stable=True)]
+        centers = centers[keep]
+        neighbors = neighbors[keep]
+        vectors = vectors[keep]
+        r = r[keep]
+        pair_cutoffs = pair_cutoffs[keep]
 
         sh = pc.spherical_harmonics(vectors) * (4.0 * torch.pi) ** 0.5
-        sh = list(torch.split(sh, pc.spherical_harmonics_split_list, dim=1))
-
         species = batch["species"]
         x = r / (
             0.1
@@ -80,40 +91,47 @@ class FastSPACE(torch.nn.Module):
             + torch.exp(pc.lengthscales[species[neighbors]])
         )
         s = cutoff_func(r, pair_cutoffs, pc.cutoff_width)
-        radial = RadialTable.apply(x, s, self.radial_table)
-        return centers, neighbors, sh, radial
+        index = EdgeIndex(centers, neighbors, len(batch["positions"]))
+        return index, sh, x, s
 
-    def radial(self, radial: torch.Tensor, layer: int) -> List[torch.Tensor]:
-        return [radial[:, a:b] for a, b in self.radial_slices[layer]]
+    def angular_factors(self, sh: torch.Tensor) -> List[torch.Tensor]:
+        """B[padded_l][e, l, ab] = sum_m U[ab, (l, m)] Y_lm(e): the compact-basis
+        image of each order l of the spherical harmonics."""
+        bm = self.base
+        factors = []
+        for padded_l in self.B_keys:
+            U = bm.U_dict[padded_l]
+            blocks = [
+                sh[:, l * l : (l + 1) ** 2] @ U[:, l * l : (l + 1) ** 2].T
+                for l in range(min(padded_l, bm.l_max) + 1)  # noqa: E741
+            ]
+            factors.append(torch.stack(blocks, dim=1))
+        return factors
 
     def forward(
         self, batch: Dict[str, torch.Tensor], outputs_to_take_gradients_of: List[str]
     ) -> Dict[str, Dict[int, torch.Tensor]]:
         bm = self.base
+        device, dtype = batch["positions"].device, batch["positions"].dtype
         U_dict = bm.U_dict = {
-            k: U.to(device=batch["positions"].device, dtype=batch["positions"].dtype)
-            for k, U in bm.U_dict.items()
+            k: U.to(device=device, dtype=dtype) for k, U in bm.U_dict.items()
         }
-        n_atoms = batch["positions"].size(0)
-        centers, neighbors, sh, radial = self.precompute(batch)
-        sh = [y * bm.initial_scaling for y in sh]
+        index, sh, x, s = self.precompute(batch)
+        sh = sh * bm.initial_scaling
 
         # first, invariant, message passing layer
         mp = bm.invariant_message_passer
+        R = RadialTable.apply(x, s, self.radial_tables[0])
         element_embedding = bm.center_embedder(
             bm.species_to_species_index[batch["species"]]
         ).unsqueeze(1)
-        center_embedding = mp.rmsnorm(element_embedding)
+        center_embedding = mp.rmsnorm(element_embedding).squeeze(1)
+        neighbors = index.neighbors.long()
         features = []
-        for l, (linear, R) in enumerate(zip(mp.linear_in, self.radial(radial, 0))):  # noqa: E741
-            density = torch.zeros(
-                (n_atoms, sh[l].shape[1], R.shape[1]), device=R.device, dtype=R.dtype
-            )
-            density.index_add_(
-                0,
-                centers,
-                sh[l].unsqueeze(2) * R.unsqueeze(1) * linear(center_embedding)[neighbors],
-            )
+        for l, linear in enumerate(mp.linear_in):  # noqa: E741
+            a = self.radial_offsets[l]
+            Q = R[:, a : a + bm.k_max_l[l]] * linear(center_embedding)[neighbors]
+            density = Density.apply(index, sh[:, l * l : (l + 1) ** 2], Q)
             features.append(mp.linear_out[l](density * mp.message_scaling))
         features[0] = features[0] + element_embedding
 
@@ -122,24 +140,23 @@ class FastSPACE(torch.nn.Module):
         )
         features = bm.cg_iterator(features, U_dict)
 
+        B = self.angular_factors(sh)
         for layer, (mp, cg) in enumerate(
             zip(bm.equivariant_message_passers, bm.generalized_cg_iterators), start=1
         ):
-            features_in = features
+            R = RadialTable.apply(x, s, self.radial_tables[layer])
             h = mp.linear_in(mp.rmsnorm(features), U_dict)
-            R = self.radial(radial, layer)
-            expansion = [sh[l].unsqueeze(2) * R[l].unsqueeze(1) for l in range(bm.l_max + 1)]  # noqa: E741
-            expansion = uncouple_features_all(
-                expansion, bm.k_max_l, U_dict, bm.l_max, mp.padded_l_list
+            pooled = EquivariantMessage.apply(
+                self.groups,
+                index,
+                float(mp.message_scaling),
+                R,
+                self.B_keys,
+                *B,
+                *h,
             )
-            messages = tensor_product(expansion, [f[neighbors] for f in h])
-            pooled = []
-            for m in messages:
-                p = torch.zeros((n_atoms,) + m.shape[1:], device=m.device, dtype=m.dtype)
-                p.index_add_(0, centers, m)
-                pooled.append(p * mp.message_scaling)
-            out = mp.linear_out(pooled, U_dict)
-            features = [fi + fo for fi, fo in zip(features_in, out, strict=True)]
+            out = mp.linear_out(list(pooled), U_dict)
+            features = [fi + fo for fi, fo in zip(features, out, strict=True)]
             features = cg(features, U_dict)
 
         features = couple_features_all(features, U_dict, bm.l_max, bm.padded_l_list)
@@ -156,7 +173,10 @@ class FastSPACE(torch.nn.Module):
             f[0] = head(f[0])
             llf[name] = f
         for name, layers in bm.last_layers.items():
-            return_dict[name] = {int(l): layer(llf[name][int(l)]) for l, layer in layers.items()}  # noqa: E741
+            return_dict[name] = {
+                int(l): layer(llf[name][int(l)])  # noqa: E741
+                for l, layer in layers.items()  # noqa: E741
+            }
         for name, f in llf.items():
             return_dict[f"{name}__llf"] = {l: t for l, t in enumerate(f)}  # noqa: E741
         return return_dict

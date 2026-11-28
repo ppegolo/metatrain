@@ -201,8 +201,8 @@ def _radial_backward_kernel(
     mv0, mv1, dmv0, dmv1 = mv0 * hs, mv1 * hs, dmv0 * hs, dmv1 * hs
     valid = e_mask & (x < x_max)
 
-    acc_u = tl.zeros((BLOCK_E,), dtype=tl.float32)
-    acc_v = tl.zeros((BLOCK_E,), dtype=tl.float32)
+    acc_u = tl.zeros((BLOCK_E,), dtype=grad_x_ptr.dtype.element_ty)
+    acc_v = tl.zeros((BLOCK_E,), dtype=grad_x_ptr.dtype.element_ty)
     for c0 in range(0, C, BLOCK_C):
         c = c0 + tl.arange(0, BLOCK_C)
         mask = valid[:, None] & (c < C)[None, :]
