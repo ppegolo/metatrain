@@ -1,4 +1,4 @@
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import torch
 
@@ -18,9 +18,14 @@ class FastSPACE(torch.nn.Module):
     passing uses fused Triton kernels over center-sorted edges.
     """
 
-    def __init__(self, base_model, n_u: int = 512, n_s: int = 32) -> None:
+    def __init__(
+        self, base_model, n_u: int = 512, n_s: int = 32, compile: bool = False
+    ) -> None:
         super().__init__()
         self.base = base_model
+        self.node_update = _node_update
+        if compile:
+            self.node_update = torch.compile(_node_update, dynamic=False)
         dtype = next(base_model.parameters()).dtype
         k_max_l = base_model.k_max_l
         l_max = base_model.l_max
@@ -138,7 +143,7 @@ class FastSPACE(torch.nn.Module):
         features = uncouple_features_all(
             features, bm.k_max_l, U_dict, bm.l_max, bm.padded_l_list
         )
-        features = bm.cg_iterator(features, U_dict)
+        features = self.node_update(bm.cg_iterator, features, None, None, U_dict)
 
         B = self.angular_factors(sh)
         for layer, (mp, cg) in enumerate(
@@ -155,9 +160,7 @@ class FastSPACE(torch.nn.Module):
                 *B,
                 *h,
             )
-            out = mp.linear_out(list(pooled), U_dict)
-            features = [fi + fo for fi, fo in zip(features, out, strict=True)]
-            features = cg(features, U_dict)
+            features = self.node_update(cg, features, mp, list(pooled), U_dict)
 
         features = couple_features_all(features, U_dict, bm.l_max, bm.padded_l_list)
         return self._heads(features)
@@ -182,7 +185,15 @@ class FastSPACE(torch.nn.Module):
         return return_dict
 
 
-def make_fast(model, n_u: int = 512, n_s: int = 32):
+def _node_update(cg, features, mp, pooled: Optional[List[torch.Tensor]], U_dict):
+    """Per-atom part of a layer: residual message update, then the CG iterations."""
+    if pooled is not None:
+        out = mp.linear_out(pooled, U_dict)
+        features = [fi + fo for fi, fo in zip(features, out, strict=True)]
+    return cg(features, U_dict)
+
+
+def make_fast(model, n_u: int = 512, n_s: int = 32, compile: bool = False):
     """Switch a trained SPACE model to the fast inference path, in place."""
-    model.module = FastSPACE(model.module.module, n_u, n_s)
+    model.module = FastSPACE(model.module.module, n_u, n_s, compile)
     return model
