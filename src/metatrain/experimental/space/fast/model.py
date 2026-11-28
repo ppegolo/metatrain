@@ -13,7 +13,7 @@ from ..modules.tensor_product import (
     uncouple_features_all,
 )
 from .message import Density, EdgeIndex, EquivariantMessage, GroupSpec
-from .radial import RadialTable, build_radial_table
+from .radial import build_radial_table
 
 
 class FastSPACE(torch.nn.Module):
@@ -25,7 +25,11 @@ class FastSPACE(torch.nn.Module):
     """
 
     def __init__(
-        self, base_model, n_u: int = 512, n_s: int = 32, compile: bool = False
+        self,
+        base_model,
+        n_u: int = 512,
+        n_s: int = 32,
+        compile: bool = False,
     ) -> None:
         super().__init__()
         self.base = base_model
@@ -129,17 +133,16 @@ class FastSPACE(torch.nn.Module):
 
         # first, invariant, message passing layer
         mp = bm.invariant_message_passer
-        R = RadialTable.apply(x, s, self.radial_tables[0])
         element_embedding = bm.center_embedder(
             bm.species_to_species_index[batch["species"]]
         ).unsqueeze(1)
         center_embedding = mp.rmsnorm(element_embedding).squeeze(1)
-        neighbors = index.neighbors.long()
         features = []
         for l, linear in enumerate(mp.linear_in):  # noqa: E741
             a = self.radial_offsets[l]
-            Q = R[:, a : a + bm.k_max_l[l]] * linear(center_embedding)[neighbors]
-            density = Density.apply(index, sh[:, l * l : (l + 1) ** 2], Q)
+            Y = sh[:, l * l : (l + 1) ** 2]
+            W = linear(center_embedding)
+            density = Density.apply(index, self.radial_tables[0], a, Y, x, s, W)
             features.append(_linear(mp.linear_out[l], density * mp.message_scaling))
         features[0] = features[0] + element_embedding
 
@@ -156,12 +159,13 @@ class FastSPACE(torch.nn.Module):
         for layer, (mp, cg) in enumerate(
             zip(passers, bm.generalized_cg_iterators), start=1
         ):
-            R = RadialTable.apply(x, s, self.radial_tables[layer])
             pooled = EquivariantMessage.apply(
                 self.groups,
                 index,
                 float(mp.message_scaling),
-                R,
+                self.radial_tables[layer],
+                x,
+                s,
                 self.B_keys,
                 *B,
                 *h,
@@ -280,7 +284,12 @@ def _node_update(cg, features, mp, pooled: Optional[List[torch.Tensor]], next_mp
     return features, h
 
 
-def make_fast(model, n_u: int = 512, n_s: int = 32, compile: bool = False):
+def make_fast(
+    model,
+    n_u: int = 512,
+    n_s: int = 32,
+    compile: bool = False,
+):
     """Switch a trained SPACE model to the fast inference path, in place.
 
     The parameters are frozen: only gradients with respect to positions (and cell)
