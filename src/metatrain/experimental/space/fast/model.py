@@ -16,6 +16,7 @@ from .node import CGIteration, fold_cg_weights
 from .message import EdgeIndex, EquivariantMessage, GroupSpec, InvariantDensity, RadialTables
 from .radial import (
     build_pair_radial_table,
+    cubic_coefficients,
     build_radial_table,
     build_radial_table_1d,
     z_ranges,
@@ -76,11 +77,16 @@ class FastSPACE(torch.nn.Module):
         self.pair = base_model.precomputer.num_neighbors_adaptive is None
         self.type_index = base_model.species_to_species_index
         if self.pair:
-            table = build_pair_radial_table(base_model, n_r).to(dtype)
+            # the quadratic and cubic coefficients, which carry little of the value and
+            # of the derivative, are stored in half precision with float32 models
+            c01, c23 = cubic_coefficients(build_pair_radial_table(base_model, n_r))
+            low = torch.float16 if dtype == torch.float32 else dtype
             self.radial_offsets = [sum(k_max_l[:l]) for l in range(l_max + 1)]  # noqa: E741
             self.radial_tables = [
-                RadialTables(table.new_zeros(2, 2, 4, 1), _channel_major(t), 0, pair=True)
-                for t in torch.split(table, sum(k_max_l), dim=-1)
+                RadialTables(_channel_major(t23.to(low)), _channel_major(t01.to(dtype)), 0, pair=True)
+                for t01, t23 in zip(
+                    torch.split(c01, sum(k_max_l), dim=-1), torch.split(c23, sum(k_max_l), dim=-1)
+                )
             ]
         else:
             # channel-major storage: the kernels read each node as one vector per channel
