@@ -478,11 +478,11 @@ class Density(torch.autograd.Function):
         s = x if s is None else s.contiguous()
         M, K = Y.shape[1], W.shape[1]
         out = torch.empty((index.n_atoms, M, K), device=Y.device, dtype=Y.dtype)
-        block_c = min(64, _next_pow2(K))
+        block_c = min(32, _next_pow2(K))
         t_args, t_kwargs = _density_table_args(table)
         _density_segment_kernel[(index.n_atoms, triton.cdiv(K, block_c))](
             Y, *t_args, x, s, col0, W, index.neighbors, index.segments,
-            out, K, **t_kwargs, M=M, MP=_next_pow2(M), BLOCK_C=block_c,
+            out, K, **t_kwargs, M=M, MP=_next_pow2(M), BLOCK_C=block_c, num_warps=1,
         )
         ctx.index, ctx.col0, ctx.one_d = index, col0, table.dim() == 3
         ctx.save_for_backward(table, Y, x, s, W)
@@ -502,6 +502,6 @@ class Density(torch.autograd.Function):
             Y, *t_args, x, s, ctx.col0, W, G.contiguous(),
             ctx.index.centers, ctx.index.neighbors, grad_Y, grad_x, grad_s, E, K,
             **t_kwargs, M=M, MP=_next_pow2(M), EDGES_PER_PROGRAM=edges_per_program,
-            BLOCK_C=_next_pow2(K),
+            BLOCK_C=_next_pow2(K), num_warps=1,
         )
         return None, None, None, grad_Y, grad_x, None if ctx.one_d else grad_s, None
