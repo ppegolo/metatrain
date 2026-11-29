@@ -13,7 +13,7 @@ from ..modules.tensor_product import (
 )
 from .edges import EdgeFeatures, spherical_harmonics_scale
 from .node import CGIteration, fold_cg_weights
-from .message import Density, EdgeIndex, EquivariantMessage, GroupSpec, RadialTables
+from .message import EdgeIndex, EquivariantMessage, GroupSpec, InvariantDensity, RadialTables
 from .radial import build_radial_table, build_radial_table_1d, z_ranges
 
 
@@ -302,16 +302,11 @@ class FastSPACE(torch.nn.Module):
         ).unsqueeze(1)
         center_embedding = mp.rmsnorm(element_embedding).squeeze(1)
         features = []
-        tables = self.radial_tables[0]
-        for l, linear in enumerate(mp.linear_in):  # noqa: E741
-            a = self.radial_offsets[l]
-            Y = sh[:, l * l : (l + 1) ** 2]
-            W = linear(center_embedding)
-            if (tables.one_d >> l) & 1:
-                density = Density.apply(index, tables.table_1d, a, Y, coords[:, 2 + l], None, W)
-            else:
-                x, s = coords[:, 0], coords[:, 1]
-                density = Density.apply(index, tables.table_2d, a, Y, x, s, W)
+        W = [linear(center_embedding) for linear in mp.linear_in]
+        densities = InvariantDensity.apply(
+            index, self.radial_tables[0], self.radial_offsets, sh, coords, *W
+        )
+        for l, density in enumerate(densities):  # noqa: E741
             features.append(_linear(mp.linear_out[l], density * mp.message_scaling))
         features[0] = features[0] + element_embedding
 
