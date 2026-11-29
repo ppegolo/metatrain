@@ -132,8 +132,24 @@ def _hermite_derivative_weights(t):
 
 
 @triton.jit
-def _table_row(T_ptr, x, s, col, c_mask, C, n_u, n_s, x_max, GRADS: tl.constexpr):
-    """g(x, s)[col] for one edge, and with GRADS also dg/dx and dg/ds."""
+def _load_node(ptr, mask):
+    """(g, dg/du, dg/ds, d2g/duds) at one table node, from a [channels, 4] tile."""
+    T = tl.load(ptr, mask=mask, other=0.0)
+    even, odd = tl.split(tl.reshape(T, (T.shape[0], 2, 2)))
+    f, fs = tl.split(even)
+    fu, fus = tl.split(odd)
+    return f, fu, fs, fus
+
+
+@triton.jit
+def _table_row(
+    T_ptr, x, s, col, c_mask, n_u, n_s, stride_u, stride_s, x_max,
+    STRIDE_C: tl.constexpr, STRIDE_Q: tl.constexpr, GRADS: tl.constexpr,
+):
+    """g(x, s)[col] for one edge, and with GRADS also dg/dx and dg/ds.
+
+    Each node of the table is read as a [channels, 4] tile, a single vector load per
+    channel when the table is stored channel-major (STRIDE_Q == 1)."""
     inv_hu = (n_u - 1.0) / tl.log(1.0 + x_max)
     inv_hs = n_s - 1.0
     hu = 1.0 / inv_hu
@@ -147,27 +163,16 @@ def _table_row(T_ptr, x, s, col, c_mask, C, n_u, n_s, x_max, GRADS: tl.constexpr
     pu0, mu0, pu1, mu1 = _hermite_weights(t)
     pv0, mv0, pv1, mv1 = _hermite_weights(w)
     mu0, mu1, mv0, mv1 = mu0 * hu, mu1 * hu, mv0 * hs, mv1 * hs
-    base = (iu.to(tl.int32) * n_s + iv.to(tl.int32)) * (4 * C) + col
-    stride_u = n_s * 4 * C
-    stride_v = 4 * C
-    mask = c_mask & (x < x_max)
-
-    f00 = tl.load(T_ptr + base, mask=mask, other=0.0)
-    fu00 = tl.load(T_ptr + base + C, mask=mask, other=0.0)
-    fv00 = tl.load(T_ptr + base + 2 * C, mask=mask, other=0.0)
-    fuv00 = tl.load(T_ptr + base + 3 * C, mask=mask, other=0.0)
-    f10 = tl.load(T_ptr + base + stride_u, mask=mask, other=0.0)
-    fu10 = tl.load(T_ptr + base + stride_u + C, mask=mask, other=0.0)
-    fv10 = tl.load(T_ptr + base + stride_u + 2 * C, mask=mask, other=0.0)
-    fuv10 = tl.load(T_ptr + base + stride_u + 3 * C, mask=mask, other=0.0)
-    f01 = tl.load(T_ptr + base + stride_v, mask=mask, other=0.0)
-    fu01 = tl.load(T_ptr + base + stride_v + C, mask=mask, other=0.0)
-    fv01 = tl.load(T_ptr + base + stride_v + 2 * C, mask=mask, other=0.0)
-    fuv01 = tl.load(T_ptr + base + stride_v + 3 * C, mask=mask, other=0.0)
-    f11 = tl.load(T_ptr + base + stride_u + stride_v, mask=mask, other=0.0)
-    fu11 = tl.load(T_ptr + base + stride_u + stride_v + C, mask=mask, other=0.0)
-    fv11 = tl.load(T_ptr + base + stride_u + stride_v + 2 * C, mask=mask, other=0.0)
-    fuv11 = tl.load(T_ptr + base + stride_u + stride_v + 3 * C, mask=mask, other=0.0)
+    q = tl.arange(0, 4)
+    ptr = (
+        T_ptr + iu.to(tl.int32) * stride_u + iv.to(tl.int32) * stride_s
+        + col[:, None] * STRIDE_C + q[None, :] * STRIDE_Q
+    )
+    mask = (c_mask & (x < x_max))[:, None]
+    f00, fu00, fv00, fuv00 = _load_node(ptr, mask)
+    f10, fu10, fv10, fuv10 = _load_node(ptr + stride_u, mask)
+    f01, fu01, fv01, fuv01 = _load_node(ptr + stride_s, mask)
+    f11, fu11, fv11, fuv11 = _load_node(ptr + stride_u + stride_s, mask)
 
     # combine along u first, for both s nodes, then along s
     a0 = pu0 * f00 + mu0 * fu00 + pu1 * f10 + mu1 * fu10

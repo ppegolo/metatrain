@@ -52,8 +52,10 @@ class FastSPACE(torch.nn.Module):
                 f"the fast SPACE kernels support l_max <= 3, this model has {l_max}"
             )
         table = build_radial_table(base_model, n_u, n_s).to(dtype)
+        # channel-major storage: the kernels read each node as one vector per channel
         self.radial_tables = [
-            t.contiguous() for t in torch.split(table, sum(k_max_l), dim=-1)
+            t.transpose(2, 3).contiguous().transpose(2, 3)
+            for t in torch.split(table, sum(k_max_l), dim=-1)
         ]
         self.radial_offsets = [sum(k_max_l[:l]) for l in range(l_max + 1)]  # noqa: E741
 

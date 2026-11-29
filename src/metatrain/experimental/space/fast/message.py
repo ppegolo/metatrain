@@ -81,59 +81,97 @@ class GroupSpec:
 
 
 @triton.jit
+def _zeros(N: tl.constexpr, BLOCK_C: tl.constexpr, dtype: tl.constexpr):
+    out = ()
+    for _ in tl.static_range(N):
+        out = out + (tl.zeros((BLOCK_C,), dtype=dtype),)
+    return out
+
+
+@triton.jit
+def _add(a, b):
+    out = ()
+    for r in tl.static_range(len(a)):
+        out = out + (a[r] + b[r],)
+    return out
+
+
+@triton.jit
+def _load_rows(ptr, N: tl.constexpr, K, c, c_mask):
+    """The N rows ptr[r * K + c] of a [N, K] matrix, as a tuple of vectors."""
+    out = ()
+    for r in tl.static_range(N):
+        out = out + (tl.load(ptr + r * K + c, mask=c_mask, other=0.0),)
+    return out
+
+
+@triton.jit
 def _tp_segment_kernel(
-    B_ptr, T_ptr, x_ptr, s_ptr, C, n_u, n_s, x_max, r_off0, r_off1, r_off2, r_off3,
+    B_ptr, T_ptr, n_u, n_s, stride_u, stride_s, x_max, x_ptr, s_ptr,
+    r_off0, r_off1, r_off2, r_off3,
     F_ptr, neighbors_ptr, segments_ptr, out_ptr, K, scale,
-    L: tl.constexpr, D: tl.constexpr, D2: tl.constexpr, TRANSPOSE: tl.constexpr,
-    BLOCK_C: tl.constexpr,
+    STRIDE_C: tl.constexpr, STRIDE_Q: tl.constexpr,
+    L: tl.constexpr, D: tl.constexpr, TRANSPOSE: tl.constexpr, BLOCK_C: tl.constexpr,
 ):
-    """out[n, i, k, c] = scale * sum_{e in segment n} sum_l R_l[e, c]
-    * sum_j B[e, l, i, j] * F[neighbor[e], j, k, c], with R_l[e, c] = g(x[e], s[e])[r_off_l + c]
+    """out[n, i, k, c] = scale * sum_{e in segment n} sum_j A[e, i, j, c] F[neighbor[e], j, k, c],
+    with A[e, i, j, c] = sum_l R_l[e, c] B[e, l, i, j] and R_l[e, c] = g(x[e], s[e])[r_off_l + c]
 
     With TRANSPOSE, B[e, l, i, j] is replaced by (-1)^l B[e, l, j, i]: the angular
     factor of the reverse edge, transposed."""
     n = tl.program_id(0)
     c = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
     c_mask = c < K
-    ik = tl.arange(0, D2)
-    i = ik // D
-    k = ik % D
-    ik_mask = ik < D * D
-    f_mask = ik_mask[:, None] & c_mask[None, :]
     start = tl.load(segments_ptr + n)
     end = tl.load(segments_ptr + n + 1)
 
-    acc = tl.zeros((D2, BLOCK_C), dtype=out_ptr.dtype.element_ty)
+    acc = _zeros(D * D, BLOCK_C, out_ptr.dtype.element_ty)
     for e in range(start, end):
         src = tl.load(neighbors_ptr + e)
         x = tl.load(x_ptr + e)
         s = tl.load(s_ptr + e)
+        F = _load_rows(F_ptr + src * (D * D * K), D * D, K, c, c_mask)
+        R = ()
         for l in tl.static_range(L):
             r_off = _r_offset(l, r_off0, r_off1, r_off2, r_off3)
-            R, _, _ = _table_row(T_ptr, x, s, r_off + c, c_mask, C, n_u, n_s, x_max, False)
+            R_l, _, _ = _table_row(
+                T_ptr, x, s, r_off + c, c_mask, n_u, n_s, stride_u, stride_s, x_max,
+                STRIDE_C, STRIDE_Q, False,
+            )
+            R = R + (R_l,)
+        delta = ()
+        for i in tl.static_range(D):
+            A = ()
             for j in tl.static_range(D):
                 if TRANSPOSE:
                     b_idx = j * D + i
                 else:
                     b_idx = i * D + j
-                Bt = tl.load(B_ptr + e * (L * D * D) + l * D * D + b_idx, mask=ik_mask, other=0.0)
-                if TRANSPOSE and l % 2 == 1:
-                    Bt = -Bt
-                Ft = tl.load(
-                    F_ptr + src * (D * D * K) + (j * D + k)[:, None] * K + c[None, :],
-                    mask=f_mask, other=0.0,
-                )
-                acc += Bt[:, None] * R[None, :] * Ft
+                a = tl.load(B_ptr + e * (L * D * D) + b_idx) * R[0]
+                for l in tl.static_range(1, L):
+                    b = tl.load(B_ptr + e * (L * D * D) + l * D * D + b_idx)
+                    if TRANSPOSE and l % 2 == 1:
+                        b = -b
+                    a += b * R[l]
+                A = A + (a,)
+            for k in tl.static_range(D):
+                v = A[0] * F[k]
+                for j in tl.static_range(1, D):
+                    v += A[j] * F[j * D + k]
+                delta = delta + (v,)
+        acc = _add(acc, delta)
 
-    tl.store(out_ptr + n * (D * D * K) + ik[:, None] * K + c[None, :], acc * scale, mask=f_mask)
+    for r in tl.static_range(D * D):
+        tl.store(out_ptr + n * (D * D * K) + r * K + c, acc[r] * scale, mask=c_mask)
 
 
 @triton.jit
 def _tp_edge_backward_kernel(
-    B_ptr, T_ptr, x_ptr, s_ptr, C, n_u, n_s, x_max, r_off0, r_off1, r_off2, r_off3,
+    B_ptr, T_ptr, n_u, n_s, stride_u, stride_s, x_max, x_ptr, s_ptr,
+    r_off0, r_off1, r_off2, r_off3,
     G_ptr, H_ptr, centers_ptr, neighbors_ptr, grad_x_ptr, grad_s_ptr, grad_B_ptr,
     E, K, scale,
-    L: tl.constexpr, D: tl.constexpr, D2: tl.constexpr,
+    STRIDE_C: tl.constexpr, STRIDE_Q: tl.constexpr,
+    L: tl.constexpr, D: tl.constexpr,
     EDGES_PER_PROGRAM: tl.constexpr, BLOCK_C: tl.constexpr,
 ):
     """With dM[e, i, j, c] = sum_k G[center, i, k, c] H[neighbor, j, k, c] and
@@ -141,13 +179,8 @@ def _tp_edge_backward_kernel(
     grad_x[e] += sum_lc dL/dR_l[e, c] dR_l/dx, likewise for s, and
     grad_B[e, l, i, j] = scale * sum_c R_l[e, c] dM[e, i, j, c].
     BLOCK_C must cover all K channels."""
-    ij = tl.arange(0, D2)
-    i = ij // D
-    j = ij % D
-    ij_mask = ij < D * D
     c = tl.arange(0, BLOCK_C)
     c_mask = c < K
-    f_mask = ij_mask[:, None] & c_mask[None, :]
     for t in range(EDGES_PER_PROGRAM):
         e = tl.program_id(0) * EDGES_PER_PROGRAM + t
         valid = e < E
@@ -156,22 +189,34 @@ def _tp_edge_backward_kernel(
         nbr = tl.load(neighbors_ptr + e)
         x = tl.load(x_ptr + e)
         s = tl.load(s_ptr + e)
-        dM = tl.zeros((D2, BLOCK_C), dtype=G_ptr.dtype.element_ty)
-        for k in tl.static_range(D):
-            Gt = tl.load(G_ptr + ctr * (D * D * K) + (i * D + k)[:, None] * K + c[None, :], mask=f_mask, other=0.0)
-            Ht = tl.load(H_ptr + nbr * (D * D * K) + (j * D + k)[:, None] * K + c[None, :], mask=f_mask, other=0.0)
-            dM += Gt * Ht
+        G = _load_rows(G_ptr + ctr * (D * D * K), D * D, K, c, c_mask)
+        H = _load_rows(H_ptr + nbr * (D * D * K), D * D, K, c, c_mask)
+        dM = ()
+        for i in tl.static_range(D):
+            for j in tl.static_range(D):
+                m = G[i * D] * H[j * D]
+                for k in tl.static_range(1, D):
+                    m += G[i * D + k] * H[j * D + k]
+                dM = dM + (m,)
         grad_x = tl.zeros((BLOCK_C,), dtype=G_ptr.dtype.element_ty)
         grad_s = tl.zeros((BLOCK_C,), dtype=G_ptr.dtype.element_ty)
         for l in tl.static_range(L):
             r_off = _r_offset(l, r_off0, r_off1, r_off2, r_off3)
-            R, dR_dx, dR_ds = _table_row(T_ptr, x, s, r_off + c, c_mask, C, n_u, n_s, x_max, True)
-            Bt = tl.load(B_ptr + e * (L * D * D) + l * D * D + ij, mask=ij_mask, other=0.0)
-            grad_R = tl.sum(Bt[:, None] * dM, axis=0)
+            R, dR_dx, dR_ds = _table_row(
+                T_ptr, x, s, r_off + c, c_mask, n_u, n_s, stride_u, stride_s, x_max,
+                STRIDE_C, STRIDE_Q, True,
+            )
+            b_ptr = B_ptr + e * (L * D * D) + l * D * D
+            grad_R = tl.load(b_ptr) * dM[0]
+            for ij in tl.static_range(1, D * D):
+                grad_R += tl.load(b_ptr + ij) * dM[ij]
             grad_x += grad_R * dR_dx
             grad_s += grad_R * dR_ds
-            grad_B = tl.sum(R[None, :] * dM, axis=1)
-            tl.store(grad_B_ptr + e * (L * D * D) + l * D * D + ij, grad_B * scale, mask=ij_mask & valid)
+            for ij in tl.static_range(D * D):
+                tl.store(
+                    grad_B_ptr + e * (L * D * D) + l * D * D + ij,
+                    tl.sum(R * dM[ij]) * scale, mask=valid,
+                )
         # one program per edge in each launch, and launches are serialized
         old_x = tl.load(grad_x_ptr + e)
         old_s = tl.load(grad_s_ptr + e)
@@ -180,19 +225,21 @@ def _tp_edge_backward_kernel(
 
 
 def _table_args(table):
-    n_u, n_s, _, C = table.shape
-    return table, C, n_u, n_s, X_MAX
+    """Kernel arguments of a [n_u, n_s, 4, C] table, which may be stored channel-major."""
+    n_u, n_s = table.shape[:2]
+    args = (table, n_u, n_s, table.stride(0), table.stride(1), X_MAX)
+    return args, {"STRIDE_C": table.stride(3), "STRIDE_Q": table.stride(2)}
 
 
 def _launch_segment(B, table, x, s, F, index: EdgeIndex, group: GroupSpec, scale, transpose):
     d, K = group.d, group.K
     out = torch.empty((index.n_atoms, d, d, K), device=F.device, dtype=F.dtype)
-    block_c = min(64, _next_pow2(K))
-    T, C, n_u, n_s, x_max = _table_args(table)
+    block_c = min(32, _next_pow2(K))
+    t_args, t_kwargs = _table_args(table)
     _tp_segment_kernel[(index.n_atoms, triton.cdiv(K, block_c))](
-        B, T, x, s, C, n_u, n_s, x_max, *_r_offsets(group.r_offsets), F,
-        index.neighbors, index.segments, out, K, scale,
-        L=group.L, D=d, D2=_next_pow2(d * d), TRANSPOSE=transpose, BLOCK_C=block_c,
+        B, *t_args, x, s, *_r_offsets(group.r_offsets), F,
+        index.neighbors, index.segments, out, K, scale, **t_kwargs,
+        L=group.L, D=d, TRANSPOSE=transpose, BLOCK_C=block_c, num_warps=1,
     )
     return out
 
@@ -235,7 +282,7 @@ class EquivariantMessage(torch.autograd.Function):
         B_dict = dict(zip(B_keys, tensors[:n_B]))
         h = tensors[n_B:]
         E = x.shape[0]
-        T, C, n_u, n_s, x_max = _table_args(table)
+        t_args, t_kwargs = _table_args(table)
 
         grad_x = torch.zeros_like(x)
         grad_s = torch.zeros_like(s)
@@ -257,10 +304,10 @@ class EquivariantMessage(torch.autograd.Function):
             grad_B_g = torch.empty((E, L, d * d), device=x.device, dtype=x.dtype)
             edges_per_program = 4
             _tp_edge_backward_kernel[(triton.cdiv(E, edges_per_program),)](
-                B, T, x, s, C, n_u, n_s, x_max, *_r_offsets(group.r_offsets), G,
+                B, *t_args, x, s, *_r_offsets(group.r_offsets), G,
                 h_g.contiguous(), index.centers, index.neighbors, grad_x, grad_s,
-                grad_B_g, E, group.K, scale,
-                L=L, D=d, D2=_next_pow2(d * d), EDGES_PER_PROGRAM=edges_per_program,
+                grad_B_g, E, group.K, scale, **t_kwargs,
+                L=L, D=d, EDGES_PER_PROGRAM=edges_per_program,
                 BLOCK_C=_next_pow2(group.K),
             )
             grad_B[group.padded_l][:, :L] += grad_B_g
@@ -273,8 +320,10 @@ class EquivariantMessage(torch.autograd.Function):
 
 @triton.jit
 def _density_segment_kernel(
-    Y_ptr, T_ptr, x_ptr, s_ptr, C, n_u, n_s, x_max, col0, W_ptr, neighbors_ptr,
-    segments_ptr, out_ptr, K, M: tl.constexpr, MP: tl.constexpr, BLOCK_C: tl.constexpr,
+    Y_ptr, T_ptr, n_u, n_s, stride_u, stride_s, x_max, x_ptr, s_ptr, col0, W_ptr,
+    neighbors_ptr, segments_ptr, out_ptr, K,
+    STRIDE_C: tl.constexpr, STRIDE_Q: tl.constexpr,
+    M: tl.constexpr, MP: tl.constexpr, BLOCK_C: tl.constexpr,
 ):
     """out[n, m, c] = sum_{e in segment n} Y[e, m] g(x[e], s[e])[col0 + c] W[neighbor, c]"""
     n = tl.program_id(0)
@@ -289,7 +338,10 @@ def _density_segment_kernel(
         nbr = tl.load(neighbors_ptr + e)
         x = tl.load(x_ptr + e)
         s = tl.load(s_ptr + e)
-        R, _, _ = _table_row(T_ptr, x, s, col0 + c, c_mask, C, n_u, n_s, x_max, False)
+        R, _, _ = _table_row(
+            T_ptr, x, s, col0 + c, c_mask, n_u, n_s, stride_u, stride_s, x_max,
+            STRIDE_C, STRIDE_Q, False,
+        )
         W = tl.load(W_ptr + nbr * K + c, mask=c_mask, other=0.0)
         Y = tl.load(Y_ptr + e * M + m, mask=m_mask, other=0.0)
         acc += Y[:, None] * (R * W)[None, :]
@@ -298,9 +350,9 @@ def _density_segment_kernel(
 
 @triton.jit
 def _density_edge_backward_kernel(
-    Y_ptr, T_ptr, x_ptr, s_ptr, C, n_u, n_s, x_max, col0, W_ptr, G_ptr, centers_ptr,
-    neighbors_ptr, grad_Y_ptr, grad_x_ptr, grad_s_ptr, E, K,
-    M: tl.constexpr, MP: tl.constexpr, EDGES_PER_PROGRAM: tl.constexpr,
+    Y_ptr, T_ptr, n_u, n_s, stride_u, stride_s, x_max, x_ptr, s_ptr, col0, W_ptr, G_ptr,
+    centers_ptr, neighbors_ptr, grad_Y_ptr, grad_x_ptr, grad_s_ptr, E, K,
+    STRIDE_C: tl.constexpr, STRIDE_Q: tl.constexpr, M: tl.constexpr, MP: tl.constexpr, EDGES_PER_PROGRAM: tl.constexpr,
     BLOCK_C: tl.constexpr,
 ):
     """Gradients of ``_density_segment_kernel`` with respect to Y, x and s.
@@ -317,7 +369,10 @@ def _density_edge_backward_kernel(
         nbr = tl.load(neighbors_ptr + e)
         x = tl.load(x_ptr + e)
         s = tl.load(s_ptr + e)
-        R, dR_dx, dR_ds = _table_row(T_ptr, x, s, col0 + c, c_mask, C, n_u, n_s, x_max, True)
+        R, dR_dx, dR_ds = _table_row(
+            T_ptr, x, s, col0 + c, c_mask, n_u, n_s, stride_u, stride_s, x_max,
+            STRIDE_C, STRIDE_Q, True,
+        )
         W = tl.load(W_ptr + nbr * K + c, mask=c_mask, other=0.0)
         Y = tl.load(Y_ptr + e * M + m, mask=m_mask, other=0.0)
         G = tl.load(
@@ -340,10 +395,10 @@ class Density(torch.autograd.Function):
         M, K = Y.shape[1], W.shape[1]
         out = torch.empty((index.n_atoms, M, K), device=Y.device, dtype=Y.dtype)
         block_c = min(64, _next_pow2(K))
-        T, C, n_u, n_s, x_max = _table_args(table)
+        t_args, t_kwargs = _table_args(table)
         _density_segment_kernel[(index.n_atoms, triton.cdiv(K, block_c))](
-            Y, T, x, s, C, n_u, n_s, x_max, col0, W, index.neighbors, index.segments,
-            out, K, M=M, MP=_next_pow2(M), BLOCK_C=block_c,
+            Y, *t_args, x, s, col0, W, index.neighbors, index.segments,
+            out, K, **t_kwargs, M=M, MP=_next_pow2(M), BLOCK_C=block_c,
         )
         ctx.index, ctx.col0 = index, col0
         ctx.save_for_backward(table, Y, x, s, W)
@@ -357,12 +412,12 @@ class Density(torch.autograd.Function):
         grad_Y = torch.empty_like(Y)
         grad_x = torch.empty_like(x)
         grad_s = torch.empty_like(s)
-        T, C, n_u, n_s, x_max = _table_args(table)
+        t_args, t_kwargs = _table_args(table)
         edges_per_program = 4
         _density_edge_backward_kernel[(triton.cdiv(E, edges_per_program),)](
-            Y, T, x, s, C, n_u, n_s, x_max, ctx.col0, W, G.contiguous(),
+            Y, *t_args, x, s, ctx.col0, W, G.contiguous(),
             ctx.index.centers, ctx.index.neighbors, grad_Y, grad_x, grad_s, E, K,
-            M=M, MP=_next_pow2(M), EDGES_PER_PROGRAM=edges_per_program,
+            **t_kwargs, M=M, MP=_next_pow2(M), EDGES_PER_PROGRAM=edges_per_program,
             BLOCK_C=_next_pow2(K),
         )
         return None, None, None, grad_Y, grad_x, grad_s, None
