@@ -196,21 +196,40 @@ def _angular(sh_ptr, Ut, L: tl.constexpr, P2: tl.constexpr):
 
 
 @triton.jit
+def _split_segment(segments_ptr, n, z, SPLIT: tl.constexpr):
+    """Edge range of part z of the SPLIT parts of segment n."""
+    start = tl.load(segments_ptr + n)
+    end = tl.load(segments_ptr + n + 1)
+    if SPLIT == 1:
+        return start, end
+    length = end - start
+    return start + length * z // SPLIT, start + length * (z + 1) // SPLIT
+
+
+@triton.jit
+def _put(ptr, value, mask, SPLIT: tl.constexpr):
+    """Store, or add to a zeroed output when SPLIT programs share it."""
+    if SPLIT == 1:
+        tl.store(ptr, value, mask=mask)
+    else:
+        tl.atomic_add(ptr, value, mask=mask, sem="relaxed")
+
+
+@triton.jit
 def _tp_segment_kernel(
     sh_ptr, NSH, U_ptr, T2_ptr, n_u, n_s, stride_u, stride_s, x_max, T1_ptr, n_z,
     stride_z, stride_pair, coords_ptr, NC, r_off0, r_off1, r_off2, r_off3,
     F_ptr, neighbors_ptr, segments_ptr, out_ptr, K, scale,
     S2C: tl.constexpr, S2Q: tl.constexpr, S1C: tl.constexpr, S1Q: tl.constexpr,
     ONE_D: tl.constexpr, PAIR: tl.constexpr, L: tl.constexpr, D: tl.constexpr,
-    BLOCK_C: tl.constexpr,
+    BLOCK_C: tl.constexpr, SPLIT: tl.constexpr,
 ):
     """out[n, i, k, c] = scale * sum_{e in segment n} sum_j A[e, i, j, c] F[neighbor[e], j, k, c],
     with A[e, i, j, c] = sum_l R_l[e, r_off_l + c] B[e, l, i, j]."""
     n = tl.program_id(0)
     c = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
     c_mask = c < K
-    start = tl.load(segments_ptr + n)
-    end = tl.load(segments_ptr + n + 1)
+    start, end = _split_segment(segments_ptr, n, tl.program_id(2), SPLIT)
 
     Ut = _load_U(U_ptr, L, D * D)
     acc = _zeros(D * D, BLOCK_C, out_ptr.dtype.element_ty)
@@ -244,7 +263,7 @@ def _tp_segment_kernel(
         acc = _add(acc, delta)
 
     for r in tl.static_range(D * D):
-        tl.store(out_ptr + n * (D * D * K) + r * K + c, acc[r] * scale, mask=c_mask)
+        _put(out_ptr + n * (D * D * K) + r * K + c, acc[r] * scale, c_mask, SPLIT)
 
 
 @triton.jit
@@ -255,7 +274,7 @@ def _tp_segment_backward_kernel(
     grad_sh_ptr, K, scale,
     S2C: tl.constexpr, S2Q: tl.constexpr, S1C: tl.constexpr, S1Q: tl.constexpr,
     ONE_D: tl.constexpr, PAIR: tl.constexpr, L: tl.constexpr, D: tl.constexpr,
-    BLOCK_C: tl.constexpr,
+    BLOCK_C: tl.constexpr, SPLIT: tl.constexpr,
 ):
     """Backward of ``_tp_segment_kernel``, run over the edges e' = (n -> i) of atom n,
     whose reverse edges e = (i -> n) carry messages from n to i. The reverse edge has
@@ -272,8 +291,7 @@ def _tp_segment_backward_kernel(
     n = tl.program_id(0)
     c = tl.arange(0, BLOCK_C)
     c_mask = c < K
-    start = tl.load(segments_ptr + n)
-    end = tl.load(segments_ptr + n + 1)
+    start, end = _split_segment(segments_ptr, n, tl.program_id(1), SPLIT)
     H = _load_rows(H_ptr + n * (D * D * K), D * D, K, c, c_mask)
     Ut = _load_U(U_ptr, L, D * D)
 
@@ -360,10 +378,20 @@ def _tp_segment_backward_kernel(
         acc = _add(acc, delta)
 
     for r in tl.static_range(D * D):
-        tl.store(grad_h_ptr + n * (D * D * K) + r * K + c, acc[r] * scale, mask=c_mask)
+        _put(grad_h_ptr + n * (D * D * K) + r * K + c, acc[r] * scale, c_mask, SPLIT)
 
 
 FORWARD_BLOCK_C = 32
+
+
+def _split(index: EdgeIndex) -> int:
+    """Programs per atom of the message kernels: enough for ~16 single-warp programs
+    per multiprocessor, up to 4."""
+    device = index.segments.device
+    if device.type != "cuda":
+        return 1
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    return max(1, min(4, -(-16 * sms // index.n_atoms)))
 
 
 class EquivariantMessage(torch.autograd.Function):
@@ -387,12 +415,15 @@ class EquivariantMessage(torch.autograd.Function):
             if K == 0:
                 outputs.append(h_g.new_zeros(h_g.shape))
                 continue
-            out = torch.empty((index.n_atoms, d, d, K), device=h_g.device, dtype=h_g.dtype)
-            _tp_segment_kernel[(index.n_atoms, triton.cdiv(K, FORWARD_BLOCK_C))](
+            split = _split(index)
+            out = (torch.empty if split == 1 else torch.zeros)(
+                (index.n_atoms, d, d, K), device=h_g.device, dtype=h_g.dtype
+            )
+            _tp_segment_kernel[(index.n_atoms, triton.cdiv(K, FORWARD_BLOCK_C), split)](
                 sh, sh.shape[1], U, *r_args, coords, coords.shape[1],
                 *_r_offsets(group.r_offsets), h_g.contiguous(), index.neighbors,
                 index.segments, out, K, scale / d**0.5, **r_kwargs,
-                L=group.L, D=d, BLOCK_C=FORWARD_BLOCK_C, num_warps=1,
+                L=group.L, D=d, BLOCK_C=FORWARD_BLOCK_C, SPLIT=split, num_warps=1,
             )
             outputs.append(out)
         ctx.groups, ctx.index, ctx.scale = groups, index, scale
@@ -413,13 +444,14 @@ class EquivariantMessage(torch.autograd.Function):
             if K == 0:
                 grad_h.append(torch.zeros_like(h_g))
                 continue
-            grad_h_g = torch.empty_like(h_g)
-            _tp_segment_backward_kernel[(index.n_atoms,)](
+            split = _split(index)
+            grad_h_g = (torch.empty_like if split == 1 else torch.zeros_like)(h_g)
+            _tp_segment_backward_kernel[(index.n_atoms, split)](
                 sh, sh.shape[1], U, *r_args, coords, coords.shape[1],
                 *_r_offsets(group.r_offsets), G.contiguous(), h_g.contiguous(),
                 index.neighbors, index.segments, grad_h_g, grad_coords, grad_sh, K,
                 ctx.scale / d**0.5, **r_kwargs,
-                L=group.L, D=d, BLOCK_C=_next_pow2(K), num_warps=1,
+                L=group.L, D=d, BLOCK_C=_next_pow2(K), SPLIT=split, num_warps=1,
             )
             grad_h.append(grad_h_g)
         return (None, None, None, None, None, grad_coords, grad_sh, *grad_h)
