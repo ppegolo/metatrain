@@ -140,8 +140,10 @@ def _edge_geometry(
 def _edge_forward_kernel(
     order_ptr, vectors_ptr, cutoffs_ptr, centers_ptr, neighbors_ptr, species_ptr,
     lengthscales_ptr, count_ptr, values_ptr, derivatives_ptr, dx, phi_col_ptr,
-    z_min_ptr, z_inv_ptr, sh_scale_ptr, sh_ptr, coords_ptr, width,
-    LMAX: tl.constexpr, NL: tl.constexpr, NPHI: tl.constexpr, BLOCK: tl.constexpr,
+    z_min_ptr, z_inv_ptr, sh_scale_ptr, sh_ptr, coords_ptr, width, type_index_ptr,
+    n_types, r_cut,
+    LMAX: tl.constexpr, NL: tl.constexpr, NPHI: tl.constexpr, PAIR: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     count = tl.load(count_ptr)
     if tl.program_id(0) * BLOCK >= count:
@@ -156,13 +158,19 @@ def _edge_forward_kernel(
     NSH: tl.constexpr = (LMAX + 1) * (LMAX + 1)
     for i in tl.static_range(NSH):
         tl.store(sh_ptr + e * NSH + i, sh[i] * tl.load(sh_scale_ptr + i), mask=mask)
-    NC: tl.constexpr = 2 + NL
-    tl.store(coords_ptr + e * NC, xs, mask=mask)
-    tl.store(coords_ptr + e * NC + 1, s, mask=mask)
-    for l in tl.static_range(NL):
-        phi, _ = _spline(values_ptr, derivatives_ptr, xs, tl.load(phi_col_ptr + l), NPHI, dx, mask)
-        t = (phi * s - tl.load(z_min_ptr + l)) * tl.load(z_inv_ptr + l)
-        tl.store(coords_ptr + e * NC + 2 + l, t, mask=mask)
+    if PAIR:
+        tc = tl.load(type_index_ptr + tl.load(species_ptr + tl.load(centers_ptr + e, mask=mask, other=0), mask=mask, other=0), mask=mask, other=0)
+        tn = tl.load(type_index_ptr + tl.load(species_ptr + tl.load(neighbors_ptr + e, mask=mask, other=0), mask=mask, other=0), mask=mask, other=0)
+        tl.store(coords_ptr + e * 2, r / r_cut, mask=mask)
+        tl.store(coords_ptr + e * 2 + 1, (tc * n_types + tn).to(r.dtype), mask=mask)
+    else:
+        NC: tl.constexpr = 2 + NL
+        tl.store(coords_ptr + e * NC, xs, mask=mask)
+        tl.store(coords_ptr + e * NC + 1, s, mask=mask)
+        for l in tl.static_range(NL):
+            phi, _ = _spline(values_ptr, derivatives_ptr, xs, tl.load(phi_col_ptr + l), NPHI, dx, mask)
+            t = (phi * s - tl.load(z_min_ptr + l)) * tl.load(z_inv_ptr + l)
+            tl.store(coords_ptr + e * NC + 2 + l, t, mask=mask)
 
 
 @triton.jit
@@ -170,8 +178,9 @@ def _edge_backward_kernel(
     order_ptr, vectors_ptr, cutoffs_ptr, centers_ptr, neighbors_ptr, species_ptr,
     lengthscales_ptr, count_ptr, values_ptr, derivatives_ptr, dx, phi_col_ptr,
     z_min_ptr, z_inv_ptr, sh_scale_ptr, grad_sh_ptr, grad_coords_ptr, grad_vectors_ptr,
-    grad_cutoffs_ptr, width,
-    LMAX: tl.constexpr, NL: tl.constexpr, NPHI: tl.constexpr, BLOCK: tl.constexpr,
+    grad_cutoffs_ptr, width, r_cut,
+    LMAX: tl.constexpr, NL: tl.constexpr, NPHI: tl.constexpr, PAIR: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     """Each candidate pair is at most one edge, so the gradients are scattered to the
     pairs without conflicts."""
@@ -184,15 +193,19 @@ def _edge_backward_kernel(
         e, mask, order_ptr, vectors_ptr, cutoffs_ptr, centers_ptr, neighbors_ptr,
         species_ptr, lengthscales_ptr, width,
     )
-    NC: tl.constexpr = 2 + NL
-    g_x = tl.load(grad_coords_ptr + e * NC, mask=mask, other=0.0)
-    g_s = tl.load(grad_coords_ptr + e * NC + 1, mask=mask, other=0.0)
-    for l in tl.static_range(NL):
-        phi, dphi = _spline(values_ptr, derivatives_ptr, xs, tl.load(phi_col_ptr + l), NPHI, dx, mask)
-        g_t = tl.load(grad_coords_ptr + e * NC + 2 + l, mask=mask, other=0.0) * tl.load(z_inv_ptr + l)
-        g_x += g_t * s * dphi
-        g_s += g_t * phi
-    g_r = g_x / scale + g_s * ds_dr
+    if PAIR:
+        g_r = tl.load(grad_coords_ptr + e * 2, mask=mask, other=0.0) / r_cut
+        g_s = tl.zeros_like(g_r)
+    else:
+        NC: tl.constexpr = 2 + NL
+        g_x = tl.load(grad_coords_ptr + e * NC, mask=mask, other=0.0)
+        g_s = tl.load(grad_coords_ptr + e * NC + 1, mask=mask, other=0.0)
+        for l in tl.static_range(NL):
+            phi, dphi = _spline(values_ptr, derivatives_ptr, xs, tl.load(phi_col_ptr + l), NPHI, dx, mask)
+            g_t = tl.load(grad_coords_ptr + e * NC + 2 + l, mask=mask, other=0.0) * tl.load(z_inv_ptr + l)
+            g_x += g_t * s * dphi
+            g_s += g_t * phi
+        g_r = g_x / scale + g_s * ds_dr
 
     NSH: tl.constexpr = (LMAX + 1) * (LMAX + 1)
     g = ()
@@ -214,6 +227,10 @@ class EdgeFeatures(torch.autograd.Function):
     s, t_0..t_{n_l - 1}) of the edges, the candidate pairs reordered by ``order``, of
     which the first ``segments[-1]`` are kept; the other rows are left unset.
 
+    With ``pair = (type_index, n_types, r_cut)``, for a fixed cutoff, the coordinates
+    are instead (r / r_cut, pair of type indices), with ``type_index`` mapping atomic
+    types to indices.
+
     ``spline`` holds the radial basis (values, derivatives, step), ``radial`` the
     spline column, z_min and 1 / (z_max - z_min) of each t_l, and ``sh_scale`` a
     factor per spherical harmonic, applied to the exact ones.
@@ -221,7 +238,8 @@ class EdgeFeatures(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, vectors, pair_cutoffs, order, centers, neighbors, segments, species,
-                lengthscales, spline, radial, sh_scale, l_max: int, width: float):
+                lengthscales, spline, radial, sh_scale, l_max: int, width: float,
+                pair=None):
         E = len(order)
         values, derivatives, dx = spline
         phi_col, z_min, z_inv = radial
@@ -229,7 +247,8 @@ class EdgeFeatures(torch.autograd.Function):
         NSH = (l_max + 1) ** 2
         vectors = vectors.contiguous()
         sh = vectors.new_empty((E, NSH))
-        coords = vectors.new_empty((E, 2 + NL))
+        coords = vectors.new_empty((E, 2 if pair is not None else 2 + NL))
+        type_index, n_types, r_cut = pair if pair is not None else (phi_col, 0, 1.0)
         count = segments[-1:]
         grid = (triton.cdiv(E, BLOCK),)
         common = (
@@ -237,13 +256,15 @@ class EdgeFeatures(torch.autograd.Function):
             count, values, derivatives, dx, phi_col, z_min, z_inv, sh_scale,
         )
         _edge_forward_kernel[grid](
-            *common, sh, coords, width, LMAX=l_max, NL=NL, NPHI=values.shape[1], BLOCK=BLOCK,
+            *common, sh, coords, width, type_index, n_types, r_cut, LMAX=l_max, NL=NL,
+            NPHI=values.shape[1], PAIR=pair is not None, BLOCK=BLOCK,
         )
         ctx.save_for_backward(
             vectors, pair_cutoffs, order, centers, neighbors, species, lengthscales,
             count, values, derivatives, phi_col, z_min, z_inv, sh_scale,
         )
         ctx.l_max, ctx.width, ctx.NL, ctx.dx = l_max, width, NL, dx
+        ctx.pair, ctx.r_cut = pair is not None, r_cut
         return sh, coords
 
     @staticmethod
@@ -257,17 +278,17 @@ class EdgeFeatures(torch.autograd.Function):
         if grad_sh is None:
             grad_sh = vectors.new_zeros((E, NSH))
         if grad_coords is None:
-            grad_coords = vectors.new_zeros((E, 2 + ctx.NL))
+            grad_coords = vectors.new_zeros((E, 2 if ctx.pair else 2 + ctx.NL))
         grad_vectors = torch.zeros_like(vectors)
         grad_cutoffs = torch.zeros_like(pair_cutoffs)
         _edge_backward_kernel[grid](
             order, vectors, pair_cutoffs, centers, neighbors, species, lengthscales,
             count, values, derivatives, ctx.dx, phi_col, z_min, z_inv, sh_scale,
             grad_sh.contiguous(),
-            grad_coords.contiguous(), grad_vectors, grad_cutoffs, ctx.width,
-            LMAX=ctx.l_max, NL=ctx.NL, NPHI=values.shape[1], BLOCK=BLOCK,
+            grad_coords.contiguous(), grad_vectors, grad_cutoffs, ctx.width, ctx.r_cut,
+            LMAX=ctx.l_max, NL=ctx.NL, NPHI=values.shape[1], PAIR=ctx.pair, BLOCK=BLOCK,
         )
-        return (grad_vectors, grad_cutoffs) + (None,) * 11
+        return (grad_vectors, grad_cutoffs) + (None,) * 12
 
 
 def spherical_harmonics_scale(module) -> torch.Tensor:
