@@ -11,6 +11,7 @@ from ..modules.tensor_product import (
     couple_features_all,
     uncouple_features_all,
 )
+from .edges import EdgeFeatures, spherical_harmonics_scale
 from .node import CGIteration, fold_cg_weights
 from .message import Density, EdgeIndex, EquivariantMessage, GroupSpec, RadialTables
 from .radial import build_radial_table, build_radial_table_1d, z_ranges
@@ -121,11 +122,30 @@ class FastSPACE(torch.nn.Module):
         sizes = [g.d * g.d * g.K for g in self.groups]
         self.main_group = sizes.index(max(sizes))
         self.side_stream: Optional[torch.cuda.Stream] = None
+        harmonics = base_model.precomputer.spherical_harmonics
+        self.sh_scale = (
+            spherical_harmonics_scale(harmonics)
+            if hasattr(harmonics, "F")
+            else torch.ones((base_model.l_max + 1) ** 2, dtype=torch.float64)
+        ).to(dtype)
+        positions = base_model.precomputer.spliner.spline_positions
+        self.spline_step = float(positions[1] - positions[0])
+        self.edge_radial = (
+            torch.tensor(self.phi_columns, dtype=torch.int32),
+            torch.tensor(self.z_min, dtype=dtype),
+            torch.tensor(self.z_inv_span, dtype=dtype),
+        )
         self.message_scalings = [
             float(mp.message_scaling) for mp in base_model.equivariant_message_passers
         ]
 
     def _apply(self, fn, recurse=True):
+        self.sh_scale = fn(self.sh_scale)
+        self.edge_radial = (
+            self.edge_radial[0].to(fn(self.edge_radial[1]).device),
+            fn(self.edge_radial[1]),
+            fn(self.edge_radial[2]),
+        )
         self.cg_weights = [
             [
                 [None if w is None else (fn(w[0]), fn(w[1]), w[2]) for w in groups]
@@ -176,20 +196,6 @@ class FastSPACE(torch.nn.Module):
         index = EdgeIndex(centers, neighbors, len(batch["positions"]))
         return index, sh, coords
 
-    def angular_factors(self, sh: torch.Tensor) -> List[torch.Tensor]:
-        """B[padded_l][e, l, ab] = sum_m U[ab, (l, m)] Y_lm(e): the compact-basis
-        image of each order l of the spherical harmonics."""
-        bm = self.base
-        factors = []
-        for padded_l in self.B_keys:
-            U = bm.U_dict[padded_l]
-            blocks = [
-                sh[:, l * l : (l + 1) ** 2] @ U[:, l * l : (l + 1) ** 2].T
-                for l in range(min(padded_l, bm.l_max) + 1)  # noqa: E741
-            ]
-            factors.append(torch.stack(blocks, dim=1))
-        return factors
-
     def forward(
         self, batch: Dict[str, torch.Tensor], outputs_to_take_gradients_of: List[str]
     ) -> Dict[str, Dict[int, torch.Tensor]]:
@@ -198,33 +204,43 @@ class FastSPACE(torch.nn.Module):
         U_dict = bm.U_dict = {
             k: U.to(device=device, dtype=dtype) for k, U in bm.U_dict.items()
         }
-        index, sh, coords = self.precompute(batch)
         if self.cuda_graphs:
-            return self._graphed_outputs(batch["species"], index, sh, coords)
+            return self._graphed_outputs(batch)
+        index, sh, coords = self.precompute(batch)
         return self._outputs(batch["species"], index, sh, coords)
 
-    def _graphed_outputs(self, species, index: EdgeIndex, sh, coords):
-        """``_outputs`` replayed from a CUDA graph, with the edges padded to a size
-        bucket. Padding edges lie after the last atom's segment, so the kernels never
-        read them."""
-        n_atoms, n_edges = len(species), len(coords)
-        padded = 64 * math.ceil(2 ** (math.ceil(16 * math.log2(n_edges)) / 16) / 64)
-        pad = padded - n_edges
+    def _graphed_outputs(self, batch: Dict[str, torch.Tensor]):
+        """``forward`` replayed from a CUDA graph, without synchronizing with the
+        device: the candidate pairs are padded to a size bucket, and the edges are all
+        the candidate pairs, sorted with the rejected and padding ones after the
+        segments of all atoms, where the kernels never read them."""
+        species = batch["species"]
+        n_atoms, n_pairs = len(species), len(batch["center_indices"])
+        pairs = 64 * math.ceil(2 ** (math.ceil(16 * math.log2(n_pairs + 1)) / 16) / 64)
+        pad = pairs - n_pairs
+
+        def padded(name: str, fill: int):
+            t = batch[name]
+            return torch.cat([t, t.new_full((pad,) + t.shape[1:], fill)])
+
         args = (
-            torch.cat([coords, coords.new_zeros(pad, coords.shape[1])]),
-            torch.cat([sh, sh.new_zeros(pad, sh.shape[1])]),
-            torch.cat([index.centers, index.centers.new_zeros(pad)]),
-            torch.cat([index.neighbors, index.neighbors.new_zeros(pad)]),
-            index.segments,
+            batch["positions"],
+            batch["cells"],
+            padded("cell_shifts", 0),
+            padded("center_indices", n_atoms),
+            padded("neighbor_indices", 0),
+            padded("structure_pairs", 0),
             species,
         )
-        key = (n_atoms, padded)
+        key = (n_atoms, pairs, len(batch["cells"]))
         if key not in self.graphs:
             output_keys: List[Tuple[str, int]] = []
 
-            def flat_outputs(coords, sh, centers, neighbors, segments, species):
-                edges = EdgeIndex.from_segments(centers, neighbors, segments, n_atoms)
-                outputs = self._outputs(species, edges, sh, coords)
+            def flat_outputs(positions, cells, shifts, centers, neighbors, structures, species):
+                index, sh, coords = self._all_pairs_edges(
+                    positions, cells, shifts, centers, neighbors, structures, species
+                )
+                outputs = self._outputs(species, index, sh, coords)
                 output_keys[:] = [(n, l) for n, d in outputs.items() for l in d]  # noqa: E741
                 return tuple(outputs[n][l] for n, l in output_keys)  # noqa: E741
 
@@ -241,6 +257,38 @@ class FastSPACE(torch.nn.Module):
         for (name, l), tensor in zip(output_keys, graphed(*args)):  # noqa: E741
             result.setdefault(name, {})[l] = tensor
         return result
+
+    def _all_pairs_edges(self, positions, cells, shifts, centers, neighbors, structures, species):
+        """Edge index, spherical harmonics and radial coordinates with one edge per
+        candidate pair; pairs with center ``len(species)`` are padding."""
+        pc = self.base.precomputer
+        n_atoms = len(species)
+        valid = centers < n_atoms
+        centers = centers.clamp(max=n_atoms - 1)
+        vectors, r, pair_cutoffs = self.pair_geometry(
+            positions, cells, shifts, centers, neighbors, structures, n_atoms,
+            pc.num_neighbors_adaptive, pc.r_cut, pc.cutoff_width, valid,
+        )
+        keys = torch.where(valid & (r <= pair_cutoffs), centers, n_atoms)
+        order = torch.argsort(keys, stable=True)
+        index = EdgeIndex(keys[order], neighbors[order], n_atoms)
+        spliner = pc.spliner
+        sh, coords = EdgeFeatures.apply(
+            vectors,
+            pair_cutoffs,
+            order,
+            index.centers.clamp(max=n_atoms - 1),
+            index.neighbors,
+            index.segments,
+            species,
+            pc.lengthscales,
+            (spliner.spline_values, spliner.spline_derivatives, self.spline_step),
+            self.edge_radial,
+            self.sh_scale,
+            self.base.l_max,
+            pc.cutoff_width,
+        )
+        return index, sh, coords
 
     def _outputs(self, species, index: EdgeIndex, sh, coords):
         bm = self.base
@@ -274,16 +322,16 @@ class FastSPACE(torch.nn.Module):
         next_passers = passers + [None]
         features, h = self._node_update(0, features, None, None, next_passers[0])
 
-        B = self.angular_factors(sh)
+        Us = [U_dict[g.padded_l].contiguous() for g in self.groups]
         for layer, mp in enumerate(passers, start=1):
             pooled = EquivariantMessage.apply(
                 self.groups,
                 index,
                 self.message_scalings[layer - 1],
                 self.radial_tables[layer],
+                Us,
                 coords,
-                self.B_keys,
-                *B,
+                sh,
                 *h,
             )
             features, h = self._node_update(
@@ -370,8 +418,12 @@ def _pair_geometry(
     num_neighbors_adaptive: Optional[float],
     r_cut: float,
     width: float,
+    valid: Optional[torch.Tensor] = None,
 ):
-    """Pair vectors, distances, and (adaptive) pair cutoffs, as in ``Precomputer``."""
+    """Pair vectors, distances, and (adaptive) pair cutoffs, as in ``Precomputer``.
+
+    Pairs where ``valid`` is false are padding: their vector is a unit vector, and
+    they do not count in the adaptive cutoff."""
     cell = cells[structure_pairs]
     shifts = cell_shifts.to(cells.dtype)
     vectors = (
@@ -381,6 +433,10 @@ def _pair_geometry(
         + shifts[:, 1:2] * cell[:, 1]
         + shifts[:, 2:3] * cell[:, 2]
     )
+    if valid is not None:
+        unit = torch.zeros_like(vectors)
+        unit[:, 0] = 1.0
+        vectors = torch.where(valid.unsqueeze(1), vectors, unit)
     r = torch.sqrt((vectors**2).sum(dim=-1))
     if num_neighbors_adaptive is None:
         return vectors, r, r_cut * torch.ones_like(r)
@@ -400,16 +456,22 @@ def _pair_geometry(
     weights = _cutoff(
         r.unsqueeze(1), probe_cutoffs[band.clamp(max=n_probes - 1)], width
     )
-    weights = torch.where(band < n_probes, weights, 0.0)
+    in_range = band < n_probes
+    if valid is not None:
+        in_range = in_range & valid.unsqueeze(1)
+    weights = torch.where(in_range, weights, 0.0)
     rows = centers.unsqueeze(1) * n_probes
     effective = torch.zeros(n_atoms * n_probes, device=r.device, dtype=r.dtype)
     effective.index_add_(
         0, (rows + band.clamp(max=n_probes - 1)).reshape(-1), weights.reshape(-1)
     )
     full = first + 4
+    counted = full < n_probes
+    if valid is not None:
+        counted = counted & valid
     ones = torch.zeros(n_atoms * n_probes, device=r.device, dtype=r.dtype)
     ones.index_add_(
-        0, centers * n_probes + full.clamp(max=n_probes - 1), (full < n_probes).to(r.dtype)
+        0, centers * n_probes + full.clamp(max=n_probes - 1), counted.to(r.dtype)
     )
     effective_num_neighbors = effective.view(n_atoms, n_probes) + torch.cumsum(
         ones.view(n_atoms, n_probes), dim=1

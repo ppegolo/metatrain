@@ -149,9 +149,26 @@ def _load_rows(ptr, N: tl.constexpr, K, c, c_mask):
 
 
 @triton.jit
+def _angular(sh_ptr, U_ptr, L: tl.constexpr, P2: tl.constexpr):
+    """Angular factors of one edge, B[l * P2 + ab] = sum_m Y[l^2 + m] U[ab, l^2 + m]
+    for l < L, with U [P2, P2] the compact-basis image of the spherical harmonics."""
+    B = ()
+    for l in tl.static_range(L):
+        Y = ()
+        for m in tl.static_range(2 * l + 1):
+            Y = Y + (tl.load(sh_ptr + l * l + m),)
+        for ab in tl.static_range(P2):
+            b = Y[0] * tl.load(U_ptr + ab * P2 + l * l)
+            for m in tl.static_range(1, 2 * l + 1):
+                b += Y[m] * tl.load(U_ptr + ab * P2 + l * l + m)
+            B = B + (b,)
+    return B
+
+
+@triton.jit
 def _tp_segment_kernel(
-    B_ptr, T2_ptr, n_u, n_s, stride_u, stride_s, x_max, T1_ptr, n_z, stride_z,
-    coords_ptr, NC, r_off0, r_off1, r_off2, r_off3,
+    sh_ptr, NSH, U_ptr, T2_ptr, n_u, n_s, stride_u, stride_s, x_max, T1_ptr, n_z,
+    stride_z, coords_ptr, NC, r_off0, r_off1, r_off2, r_off3,
     F_ptr, neighbors_ptr, segments_ptr, out_ptr, K, scale,
     S2C: tl.constexpr, S2Q: tl.constexpr, S1C: tl.constexpr, S1Q: tl.constexpr,
     ONE_D: tl.constexpr, L: tl.constexpr, D: tl.constexpr, BLOCK_C: tl.constexpr,
@@ -170,6 +187,7 @@ def _tp_segment_kernel(
         x = tl.load(coords_ptr + e * NC)
         s = tl.load(coords_ptr + e * NC + 1)
         F = _load_rows(F_ptr + src * (D * D * K), D * D, K, c, c_mask)
+        B = _angular(sh_ptr + e * NSH, U_ptr, L, D * D)
         R = ()
         for l in tl.static_range(L):
             R_l, _, _ = _radial(
@@ -182,9 +200,9 @@ def _tp_segment_kernel(
         for i in tl.static_range(D):
             A = ()
             for j in tl.static_range(D):
-                a = tl.load(B_ptr + e * (L * D * D) + i * D + j) * R[0]
+                a = B[i * D + j] * R[0]
                 for l in tl.static_range(1, L):
-                    a += tl.load(B_ptr + e * (L * D * D) + l * D * D + i * D + j) * R[l]
+                    a += B[l * D * D + i * D + j] * R[l]
                 A = A + (a,)
             for k in tl.static_range(D):
                 v = A[0] * F[k]
@@ -199,10 +217,10 @@ def _tp_segment_kernel(
 
 @triton.jit
 def _tp_segment_backward_kernel(
-    B_ptr, T2_ptr, n_u, n_s, stride_u, stride_s, x_max, T1_ptr, n_z, stride_z,
-    coords_ptr, NC, r_off0, r_off1, r_off2, r_off3,
-    G_ptr, H_ptr, neighbors_ptr, segments_ptr, grad_h_ptr, grad_coords_ptr, grad_B_ptr,
-    E, K, scale,
+    sh_ptr, NSH, U_ptr, T2_ptr, n_u, n_s, stride_u, stride_s, x_max, T1_ptr, n_z,
+    stride_z, coords_ptr, NC, r_off0, r_off1, r_off2, r_off3,
+    G_ptr, H_ptr, neighbors_ptr, segments_ptr, grad_h_ptr, grad_coords_ptr,
+    grad_sh_ptr, K, scale,
     S2C: tl.constexpr, S2Q: tl.constexpr, S1C: tl.constexpr, S1Q: tl.constexpr,
     ONE_D: tl.constexpr, L: tl.constexpr, D: tl.constexpr, BLOCK_C: tl.constexpr,
 ):
@@ -212,22 +230,18 @@ def _tp_segment_backward_kernel(
 
     - grad_h[n, a, k] = scale * sum_{e'} sum_b sum_l s_l R_l B[e', l, b, a] G[i, b, k];
     - the gradients of the reverse edge e, with dM[a, b] = sum_k G[i, a, k] H[n, b, k],
-      are added to the slot of e', whose coordinates and angular factor are the same
-      functions of the positions (up to s_l): grad_B[e', l, a, b] =
-      scale * s_l * sum_c R_l dM[a, b], and the coordinates get
-      scale * sum_c (sum_ab s_l B[e', l, a, b] dM[a, b]) dR_l.
+      are added to the slot of e', whose coordinates and spherical harmonics are the
+      same functions of the positions (up to s_l): B[e', l] gets
+      scale * s_l * sum_c R_l dM, passed on to the spherical harmonics through U, and
+      the coordinates get scale * sum_c (sum_ab s_l B[e', l, a, b] dM[a, b]) dR_l.
 
-    Each channel block writes its own slice of ``grad_coords`` [n_blocks, E, NC] and
-    ``grad_B`` [n_blocks, E, L, D * D], summed afterwards."""
+    BLOCK_C covers all K channels, so that each edge is handled by one program."""
     n = tl.program_id(0)
-    block = tl.program_id(1)
-    c = block * BLOCK_C + tl.arange(0, BLOCK_C)
+    c = tl.arange(0, BLOCK_C)
     c_mask = c < K
     start = tl.load(segments_ptr + n)
     end = tl.load(segments_ptr + n + 1)
     H = _load_rows(H_ptr + n * (D * D * K), D * D, K, c, c_mask)
-    grad_coords_ptr += block * E * NC
-    grad_B_ptr += block * E * (L * D * D)
 
     acc = _zeros(D * D, BLOCK_C, grad_h_ptr.dtype.element_ty)
     for e in range(start, end):
@@ -235,6 +249,7 @@ def _tp_segment_backward_kernel(
         x = tl.load(coords_ptr + e * NC)
         s = tl.load(coords_ptr + e * NC + 1)
         G = _load_rows(G_ptr + i * (D * D * K), D * D, K, c, c_mask)
+        B = _angular(sh_ptr + e * NSH, U_ptr, L, D * D)
         dM = ()
         for a in tl.static_range(D):
             for b in tl.static_range(D):
@@ -252,10 +267,9 @@ def _tp_segment_backward_kernel(
                 T1_ptr, n_z, stride_z, S2C, S2Q, S1C, S1Q, ONE_D, True,
             )
             R = R + (R_l,)
-            b_ptr = B_ptr + e * (L * D * D) + l * D * D
-            grad_R = tl.load(b_ptr) * dM[0]
+            grad_R = B[l * D * D] * dM[0]
             for ab in tl.static_range(1, D * D):
-                grad_R += tl.load(b_ptr + ab) * dM[ab]
+                grad_R += B[l * D * D + ab] * dM[ab]
             if l % 2 == 1:
                 grad_R = -grad_R
             if (ONE_D >> l) & 1:
@@ -264,11 +278,18 @@ def _tp_segment_backward_kernel(
             else:
                 grad_x += grad_R * d1
                 grad_s += grad_R * d2
+            gB = ()
             for ab in tl.static_range(D * D):
-                gB = tl.sum(R_l * dM[ab]) * scale
+                g = tl.sum(R_l * dM[ab]) * scale
                 if l % 2 == 1:
-                    gB = -gB
-                tl.store(grad_B_ptr + e * (L * D * D) + l * D * D + ab, gB)
+                    g = -g
+                gB = gB + (g,)
+            for m in tl.static_range(2 * l + 1):
+                g = gB[0] * tl.load(U_ptr + l * l + m)
+                for ab in tl.static_range(1, D * D):
+                    g += gB[ab] * tl.load(U_ptr + ab * D * D + l * l + m)
+                y_ptr = grad_sh_ptr + e * NSH + l * l + m
+                tl.store(y_ptr, tl.load(y_ptr) + g)
         x_ptr = grad_coords_ptr + e * NC
         tl.store(x_ptr, tl.load(x_ptr) + tl.sum(grad_x) * scale)
         tl.store(x_ptr + 1, tl.load(x_ptr + 1) + tl.sum(grad_s) * scale)
@@ -277,12 +298,12 @@ def _tp_segment_backward_kernel(
         for a in tl.static_range(D):
             A = ()
             for b in tl.static_range(D):
-                w = tl.load(B_ptr + e * (L * D * D) + b * D + a) * R[0]
+                w = B[b * D + a] * R[0]
                 for l in tl.static_range(1, L):
-                    bl = tl.load(B_ptr + e * (L * D * D) + l * D * D + b * D + a)
                     if l % 2 == 1:
-                        bl = -bl
-                    w += bl * R[l]
+                        w -= B[l * D * D + b * D + a] * R[l]
+                    else:
+                        w += B[l * D * D + b * D + a] * R[l]
                 A = A + (w,)
             for k in tl.static_range(D):
                 v = A[0] * G[k]
@@ -295,85 +316,66 @@ def _tp_segment_backward_kernel(
         tl.store(grad_h_ptr + n * (D * D * K) + r * K + c, acc[r] * scale, mask=c_mask)
 
 
-def _block_c(d: int, backward: bool) -> int:
-    """Channels per program, each program being a single warp."""
-    return 64 if backward and d > 1 else 32
+FORWARD_BLOCK_C = 32
 
 
 class EquivariantMessage(torch.autograd.Function):
     """Pooled messages of one equivariant layer, for all feature groups at once.
 
     Inputs: the layer's radial tables, the edge coordinates ``coords`` [E, NC], the
-    angular factors ``B[padded_l]`` [E, L, d*d] and the (already linearly transformed)
+    spherical harmonics ``sh`` [E, NSH], the matrix ``U`` [d*d, d*d] of each group,
+    which maps them to its angular factors, and the (already linearly transformed)
     node features ``h[g]`` [N, d, d, K].
     Output: ``pooled[g]`` [N, d, d, K].
     """
 
     @staticmethod
     def forward(ctx, groups: List[GroupSpec], index: EdgeIndex, scale: float,
-                radial: RadialTables, coords, B_keys, *tensors):
-        coords = coords.contiguous()
-        n_B = len(B_keys)
-        B_dict = dict(zip(B_keys, tensors[:n_B]))
-        h = tensors[n_B:]
+                radial: RadialTables, Us: List[torch.Tensor], coords, sh, *h):
+        coords, sh = coords.contiguous(), sh.contiguous()
         r_args, r_kwargs = radial.args()
         outputs = []
-        for group, h_g in zip(groups, h):
+        for group, U, h_g in zip(groups, Us, h):
             d, K = group.d, group.K
             if K == 0:
                 outputs.append(h_g.new_zeros(h_g.shape))
                 continue
             out = torch.empty((index.n_atoms, d, d, K), device=h_g.device, dtype=h_g.dtype)
-            block_c = _block_c(d, backward=False)
-            _tp_segment_kernel[(index.n_atoms, triton.cdiv(K, block_c))](
-                B_dict[group.padded_l][:, : group.L].contiguous(), *r_args, coords,
-                coords.shape[1], *_r_offsets(group.r_offsets), h_g.contiguous(),
-                index.neighbors, index.segments, out, K, scale / d**0.5, **r_kwargs,
-                L=group.L, D=d, BLOCK_C=block_c, num_warps=1,
+            _tp_segment_kernel[(index.n_atoms, triton.cdiv(K, FORWARD_BLOCK_C))](
+                sh, sh.shape[1], U, *r_args, coords, coords.shape[1],
+                *_r_offsets(group.r_offsets), h_g.contiguous(), index.neighbors,
+                index.segments, out, K, scale / d**0.5, **r_kwargs,
+                L=group.L, D=d, BLOCK_C=FORWARD_BLOCK_C, num_warps=1,
             )
             outputs.append(out)
         ctx.groups, ctx.index, ctx.scale = groups, index, scale
-        ctx.radial, ctx.B_keys = radial, B_keys
-        ctx.save_for_backward(coords, *tensors)
+        ctx.radial, ctx.Us = radial, Us
+        ctx.save_for_backward(coords, sh, *h)
         return tuple(outputs)
 
     @staticmethod
     def backward(ctx, *grad_outputs):
-        coords, *tensors = ctx.saved_tensors
-        groups, index, B_keys = ctx.groups, ctx.index, ctx.B_keys
-        n_B = len(B_keys)
-        B_dict = dict(zip(B_keys, tensors[:n_B]))
-        h = tensors[n_B:]
-        E, NC = coords.shape
+        coords, sh, *h = ctx.saved_tensors
+        groups, index = ctx.groups, ctx.index
         r_args, r_kwargs = ctx.radial.args()
-
-        n_blocks = max(triton.cdiv(g.K, _block_c(g.d, backward=True)) for g in groups)
-        grad_coords = coords.new_zeros((n_blocks, E, NC))
-        grad_B = {key: torch.zeros_like(B) for key, B in B_dict.items()}
+        grad_coords = torch.zeros_like(coords)
+        grad_sh = torch.zeros_like(sh)
         grad_h = []
-        for group, h_g, G in zip(groups, h, grad_outputs):
-            d, L, K = group.d, group.L, group.K
+        for group, U, h_g, G in zip(groups, ctx.Us, h, grad_outputs):
+            d, K = group.d, group.K
             if K == 0:
                 grad_h.append(torch.zeros_like(h_g))
                 continue
-            block_c = _block_c(d, backward=True)
-            blocks = triton.cdiv(K, block_c)
             grad_h_g = torch.empty_like(h_g)
-            grad_B_g = coords.new_zeros((blocks, E, L, d * d))
-            _tp_segment_backward_kernel[(index.n_atoms, blocks)](
-                B_dict[group.padded_l][:, :L].contiguous(), *r_args, coords, NC,
+            _tp_segment_backward_kernel[(index.n_atoms,)](
+                sh, sh.shape[1], U, *r_args, coords, coords.shape[1],
                 *_r_offsets(group.r_offsets), G.contiguous(), h_g.contiguous(),
-                index.neighbors, index.segments, grad_h_g, grad_coords, grad_B_g,
-                E, K, ctx.scale / d**0.5, **r_kwargs,
-                L=L, D=d, BLOCK_C=block_c, num_warps=1,
+                index.neighbors, index.segments, grad_h_g, grad_coords, grad_sh, K,
+                ctx.scale / d**0.5, **r_kwargs,
+                L=group.L, D=d, BLOCK_C=_next_pow2(K), num_warps=1,
             )
             grad_h.append(grad_h_g)
-            grad_B[group.padded_l][:, :L] += grad_B_g.sum(0)
-
-        return (
-            None, None, None, None, grad_coords.sum(0), None,
-            *[grad_B[k] for k in B_keys], *grad_h,
-        )
+        return (None, None, None, None, None, grad_coords, grad_sh, *grad_h)
 
 
 @triton.jit
@@ -424,21 +426,24 @@ def _density_segment_kernel(
 @triton.jit
 def _density_edge_backward_kernel(
     Y_ptr, T_ptr, n_a, n_b, stride_a, stride_b, x_max, p_ptr, q_ptr, col0, W_ptr, G_ptr,
-    centers_ptr, neighbors_ptr, grad_Y_ptr, grad_p_ptr, grad_q_ptr, E, K,
+    centers_ptr, neighbors_ptr, grad_Y_ptr, grad_p_ptr, grad_q_ptr, count_ptr, E, K,
     STRIDE_C: tl.constexpr, STRIDE_Q: tl.constexpr, ONE_D: tl.constexpr,
     M: tl.constexpr, MP: tl.constexpr, EDGES_PER_PROGRAM: tl.constexpr,
     BLOCK_C: tl.constexpr,
 ):
-    """Gradients of ``_density_segment_kernel`` with respect to Y and the coordinates.
-    BLOCK_C must cover all K channels."""
+    """Gradients of ``_density_segment_kernel`` with respect to Y and the coordinates,
+    for the first ``count`` edges. BLOCK_C must cover all K channels."""
     m = tl.arange(0, MP)
     m_mask = m < M
     c = tl.arange(0, BLOCK_C)
     c_mask = c < K
+    count = tl.load(count_ptr)
+    if tl.program_id(0) * EDGES_PER_PROGRAM >= count:
+        return
     for t in range(EDGES_PER_PROGRAM):
         e = tl.program_id(0) * EDGES_PER_PROGRAM + t
-        valid = e < E
-        e = tl.minimum(e, E - 1)
+        valid = e < count
+        e = tl.minimum(e, count - 1)
         ctr = tl.load(centers_ptr + e)
         nbr = tl.load(neighbors_ptr + e)
         R, d1, d2 = _density_radial(
@@ -493,14 +498,15 @@ class Density(torch.autograd.Function):
         table, Y, x, s, W = ctx.saved_tensors
         E, M = Y.shape
         K = W.shape[1]
-        grad_Y = torch.empty_like(Y)
-        grad_x = torch.empty_like(x)
-        grad_s = torch.empty_like(s)
+        grad_Y = torch.zeros_like(Y)
+        grad_x = torch.zeros_like(x)
+        grad_s = torch.zeros_like(s)
         t_args, t_kwargs = _density_table_args(table)
         edges_per_program = 4
         _density_edge_backward_kernel[(triton.cdiv(E, edges_per_program),)](
             Y, *t_args, x, s, ctx.col0, W, G.contiguous(),
-            ctx.index.centers, ctx.index.neighbors, grad_Y, grad_x, grad_s, E, K,
+            ctx.index.centers, ctx.index.neighbors, grad_Y, grad_x, grad_s,
+            ctx.index.segments[-1:], E, K,
             **t_kwargs, M=M, MP=_next_pow2(M), EDGES_PER_PROGRAM=edges_per_program,
             BLOCK_C=_next_pow2(K), num_warps=1,
         )
