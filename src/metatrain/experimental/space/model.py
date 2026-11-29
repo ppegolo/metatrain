@@ -670,6 +670,7 @@ def _sum_over_atoms(tensor_map: TensorMap, n_systems: int) -> TensorMap:
                     values=torch.arange(
                         n_systems, device=values.device, dtype=torch.int32
                     ).unsqueeze(1),
+                    assume_unique=True,
                 ),
                 components=block.components,
                 properties=block.properties,
