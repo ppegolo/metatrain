@@ -14,7 +14,12 @@ from ..modules.tensor_product import (
 from .edges import EdgeFeatures, NeighborCounts, PairGeometry, spherical_harmonics_scale
 from .node import CGIteration, fold_cg_weights
 from .message import EdgeIndex, EquivariantMessage, GroupSpec, InvariantDensity, RadialTables
-from .radial import build_radial_table, build_radial_table_1d, z_ranges
+from .radial import (
+    build_pair_radial_table,
+    build_radial_table,
+    build_radial_table_1d,
+    z_ranges,
+)
 
 
 class FastSPACE(torch.nn.Module):
@@ -34,6 +39,7 @@ class FastSPACE(torch.nn.Module):
         compile: bool = False,
         cuda_graphs: bool = False,
         n_z: int = 4096,
+        n_r: int = 2048,
     ) -> None:
         super().__init__()
         self.base = base_model
@@ -66,30 +72,41 @@ class FastSPACE(torch.nn.Module):
         self.z_inv_span = [1.0 / (hi - lo) if hi > lo else 0.0 for lo, hi in ranges]
         self.phi_columns = [sum(n_max_l[:l]) for l in range(l_max + 1)]  # noqa: E741
 
-        # channel-major storage: the kernels read each node as one vector per channel
-        table_2d = build_radial_table(base_model, n_u, n_s).to(dtype)
-        layers_2d = torch.split(table_2d, sum(k_max_l), dim=-1)
-        columns_2d = torch.cat([
-            torch.arange(sum(k_max_l[:l]), sum(k_max_l[: l + 1]))
-            for l in range(l_max + 1)  # noqa: E741
-            if not one_d[l]
-        ] + [torch.zeros(0, dtype=torch.long)])
-        if any(one_d):
-            table_1d = build_radial_table_1d(base_model, n_z).to(dtype)
-            layers_1d = torch.split(
-                table_1d, sum(k for k, o in zip(k_max_l, one_d) if o), dim=-1
-            )
+        # with a fixed cutoff, x and s are functions of r for each pair of atomic types
+        self.pair = base_model.precomputer.num_neighbors_adaptive is None
+        self.type_index = base_model.species_to_species_index
+        if self.pair:
+            table = build_pair_radial_table(base_model, n_r).to(dtype)
+            self.radial_offsets = [sum(k_max_l[:l]) for l in range(l_max + 1)]  # noqa: E741
+            self.radial_tables = [
+                RadialTables(table.new_zeros(2, 2, 4, 1), _channel_major(t), 0, pair=True)
+                for t in torch.split(table, sum(k_max_l), dim=-1)
+            ]
         else:
-            layers_1d = [table_2d.new_zeros(2, 2, 1)] * len(layers_2d)
-        one_d_mask = sum(1 << l for l, o in enumerate(one_d) if o)  # noqa: E741
-        self.radial_tables = [
-            RadialTables(
-                _channel_major(t2[..., columns_2d.to(t2.device)] if len(columns_2d) else t2[..., :1]),
-                _channel_major(t1),
-                one_d_mask,
-            )
-            for t2, t1 in zip(layers_2d, layers_1d)
-        ]
+            # channel-major storage: the kernels read each node as one vector per channel
+            table_2d = build_radial_table(base_model, n_u, n_s).to(dtype)
+            layers_2d = torch.split(table_2d, sum(k_max_l), dim=-1)
+            columns_2d = torch.cat([
+                torch.arange(sum(k_max_l[:l]), sum(k_max_l[: l + 1]))
+                for l in range(l_max + 1)  # noqa: E741
+                if not one_d[l]
+            ] + [torch.zeros(0, dtype=torch.long)])
+            if any(one_d):
+                table_1d = build_radial_table_1d(base_model, n_z).to(dtype)
+                layers_1d = torch.split(
+                    table_1d, sum(k for k, o in zip(k_max_l, one_d) if o), dim=-1
+                )
+            else:
+                layers_1d = [table_2d.new_zeros(2, 2, 1)] * len(layers_2d)
+            one_d_mask = sum(1 << l for l, o in enumerate(one_d) if o)  # noqa: E741
+            self.radial_tables = [
+                RadialTables(
+                    _channel_major(t2[..., columns_2d.to(t2.device)] if len(columns_2d) else t2[..., :1]),
+                    _channel_major(t1),
+                    one_d_mask,
+                )
+                for t2, t1 in zip(layers_2d, layers_1d)
+            ]
 
         self.groups = []
         for g in range(l_max + 1):
@@ -139,6 +156,7 @@ class FastSPACE(torch.nn.Module):
         ]
 
     def _apply(self, fn, recurse=True):
+        self.type_index = fn(self.type_index)
         self.sh_scale = fn(self.sh_scale)
         self.edge_radial = (
             self.edge_radial[0].to(fn(self.edge_radial[1]).device),
@@ -191,6 +209,8 @@ class FastSPACE(torch.nn.Module):
             self.phi_columns,
             self.z_min,
             self.z_inv_span,
+            self._pair_types(species[centers], species[neighbors]),
+            pc.r_cut,
         )
         index = EdgeIndex(centers, neighbors, len(batch["positions"]))
         return index, sh, coords
@@ -284,8 +304,17 @@ class FastSPACE(torch.nn.Module):
             self.sh_scale,
             self.base.l_max,
             pc.cutoff_width,
+            (self.type_index, len(self.base.atomic_types), pc.r_cut) if self.pair else None,
         )
         return index, sh, coords
+
+    def _pair_types(self, center_types, neighbor_types) -> Optional[torch.Tensor]:
+        """Index of the pair of atomic types of each edge, with a fixed cutoff."""
+        if not self.pair:
+            return None
+        n_types = len(self.base.atomic_types)
+        index = self.type_index[center_types] * n_types + self.type_index[neighbor_types]
+        return index.to(self.sh_scale.dtype)
 
     def _outputs(self, species, index: EdgeIndex, sh, coords):
         bm = self.base
@@ -452,11 +481,16 @@ def _edge_features(
     phi_columns: List[int],
     z_min: List[float],
     z_inv_span: List[float],
+    pair_types: Optional[torch.Tensor] = None,
+    r_cut: float = 0.0,
 ):
     """Spherical harmonics and radial coordinates of the edges: the scaled distance x,
     the cutoff value s, and t_l = (phi_l(x) s - z_min_l) / (z_max_l - z_min_l) for
-    each l, packed as [x, s, t_0, ..., t_lmax]."""
+    each l, packed as [x, s, t_0, ..., t_lmax]; with ``pair_types``, for a fixed
+    cutoff, [r / r_cut, pair_types]."""
     sh = spherical_harmonics(vectors) * (4.0 * torch.pi) ** 0.5
+    if pair_types is not None:
+        return sh, torch.stack([r / r_cut, pair_types], dim=1)
     x = r / (0.1 + torch.exp(lengthscale_c) + torch.exp(lengthscale_n))
     s = _cutoff(r, pair_cutoffs, width)
     inside = x < 10.0
@@ -500,6 +534,7 @@ def make_fast(
     compile: bool = False,
     cuda_graphs: bool = False,
     n_z: int = 4096,
+    n_r: int = 2048,
 ):
     """Switch a trained SPACE model to the fast inference path, in place.
 
@@ -507,5 +542,5 @@ def make_fast(
     are needed for forces and stresses.
     """
     model.requires_grad_(False)
-    model.module = FastSPACE(model.module.module, n_u, n_s, compile, cuda_graphs, n_z)
+    model.module = FastSPACE(model.module.module, n_u, n_s, compile, cuda_graphs, n_z, n_r)
     return model

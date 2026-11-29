@@ -129,6 +129,37 @@ def build_radial_table_1d(base_model, n_z: int):
     return torch.cat(columns, dim=2)
 
 
+@torch.no_grad()
+def build_pair_radial_table(base_model, n_r: int):
+    """For a fixed cutoff, where x and s depend only on the distance r and the
+    atomic types of the pair, tabulate g and its derivative on a uniform grid in
+    t = r / r_cut over [0, 1], for each ordered pair of atomic types, in float64.
+
+    :return: table of shape [S * S, n_r, 2, C] holding (g, dg/dt), with the pair
+        (a, b) of type indices at a * S + b
+    """
+    from .model import _cutoff
+
+    base_model = copy.deepcopy(base_model).to(torch.float64)
+    pc = base_model.precomputer
+    device = pc.lengthscales.device
+    g = _radial_function(base_model)
+    r = torch.linspace(0.0, pc.r_cut, n_r, dtype=torch.float64, device=device)
+    tables = []
+    for a in base_model.atomic_types:
+        for b in base_model.atomic_types:
+            scale = 0.1 + torch.exp(pc.lengthscales[a]) + torch.exp(pc.lengthscales[b])
+
+            def h(r, scale=scale):
+                x = r / scale
+                value = g(x.clamp(max=X_MAX - 1e-9), _cutoff(r, pc.r_cut, pc.cutoff_width))
+                return torch.where((x < X_MAX).unsqueeze(1), value, 0.0)
+
+            f, f_t = jvp(h, (r,), (torch.full_like(r, pc.r_cut),))
+            tables.append(torch.stack([f, f_t], dim=1))
+    return torch.stack(tables)
+
+
 def _hermite(t):
     t2 = t * t
     t3 = t2 * t
