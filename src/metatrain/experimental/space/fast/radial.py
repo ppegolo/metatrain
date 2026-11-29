@@ -160,6 +160,21 @@ def build_pair_radial_table(base_model, n_r: int):
     return torch.stack(tables)
 
 
+def cubic_coefficients(table):
+    """Per-interval cubic coefficients of a 1D Hermite table [..., n, 2, C] of
+    (g, dg/dt) on a uniform grid in t over [0, 1]: g = c0 + c1 w + c2 w^2 + c3 w^3 in
+    interval k, with w = (n - 1) t - k.
+
+    :return: (c0, c1) and (c2, c3), each [..., n - 1, 2, C]
+    """
+    n = table.shape[-3]
+    g, m = table[..., 0, :], table[..., 1, :] / (n - 1)
+    g0, g1, m0, m1 = g[..., :-1, :], g[..., 1:, :], m[..., :-1, :], m[..., 1:, :]
+    c2 = 3 * (g1 - g0) - 2 * m0 - m1
+    c3 = 2 * (g0 - g1) + m0 + m1
+    return torch.stack([g0, m0], dim=-2), torch.stack([c2, c3], dim=-2)
+
+
 def _hermite(t):
     t2 = t * t
     t3 = t2 * t
@@ -315,4 +330,25 @@ def _table_1d_row(T_ptr, t, col, c_mask, n_z, stride_z, STRIDE_C: tl.constexpr,
         dp0, dm0, dp1, dm1 = _hermite_derivative_weights(w)
         d_dt = (dp0 * f0 + dm0 / inv_h * ft0 + dp1 * f1 + dm1 / inv_h * ft1) * inv_h
         return value, d_dt
+    return value, value
+
+
+@triton.jit
+def _table_cubic_row(T01_ptr, T23_ptr, t, col, c_mask, n_z, stride_z,
+                     STRIDE_C: tl.constexpr, STRIDE_Q: tl.constexpr, GRADS: tl.constexpr):
+    """g(t)[col] for one edge, and with GRADS also dg/dt, from the cubic coefficients
+    of ``cubic_coefficients``, (c0, c1) at T01 and (c2, c3) at T23, possibly in lower
+    precision, both laid out as [n_z - 1, 2, C]."""
+    inv_h = n_z - 1.0
+    v = t * inv_h
+    iz = tl.minimum(tl.maximum(tl.floor(v), 0.0), n_z - 2.0)
+    w = v - iz
+    q = tl.arange(0, 2)
+    offset = iz.to(tl.int32) * stride_z + col[:, None] * STRIDE_C + q[None, :] * STRIDE_Q
+    c0, c1 = tl.split(tl.load(T01_ptr + offset, mask=c_mask[:, None], other=0.0))
+    c23 = tl.load(T23_ptr + offset, mask=c_mask[:, None], other=0.0).to(c0.dtype)
+    c2, c3 = tl.split(c23)
+    value = c0 + w * (c1 + w * (c2 + w * c3))
+    if GRADS:
+        return value, (c1 + w * (2.0 * c2 + 3.0 * w * c3)) * inv_h
     return value, value
