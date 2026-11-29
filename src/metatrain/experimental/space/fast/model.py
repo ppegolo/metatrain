@@ -116,6 +116,11 @@ class FastSPACE(torch.nn.Module):
             ]
             for cg in [base_model.cg_iterator, *base_model.generalized_cg_iterators]
         ]
+        # the CG iterations of the smaller groups run on a side stream, concurrently
+        # with those of the largest one
+        sizes = [g.d * g.d * g.K for g in self.groups]
+        self.main_group = sizes.index(max(sizes))
+        self.side_stream: Optional[torch.cuda.Stream] = None
         self.message_scalings = [
             float(mp.message_scaling) for mp in base_model.equivariant_message_passers
         ]
@@ -296,13 +301,33 @@ class FastSPACE(torch.nn.Module):
         message-passing layer."""
         if pooled is not None:
             features = self.message_update(mp, features, pooled)
-        for weights in self.cg_weights[block]:
-            features = [
-                f if w is None else CGIteration.apply(f, *w)
-                for f, w in zip(features, weights)
-            ]
+        features = list(features)
+        main = self.main_group
+        if features[main].is_cuda:
+            if self.side_stream is None:
+                self.side_stream = torch.cuda.Stream(features[main].device)
+            current = torch.cuda.current_stream()
+            self.side_stream.wait_stream(current)
+            with torch.cuda.stream(self.side_stream):
+                for g in range(len(features)):
+                    if g != main:
+                        features[g] = self._cg_chain(block, g, features[g])
+            features[main] = self._cg_chain(block, main, features[main])
+            current.wait_stream(self.side_stream)
+            for g in range(len(features)):
+                if g != main:
+                    features[g].record_stream(current)
+        else:
+            for g in range(len(features)):
+                features[g] = self._cg_chain(block, g, features[g])
         h = None if next_mp is None else self.message_input(next_mp, features)
         return features, h
+
+    def _cg_chain(self, block: int, group: int, X):
+        for weights in self.cg_weights[block]:
+            if weights[group] is not None:
+                X = CGIteration.apply(X, *weights[group])
+        return X
 
     def _heads(self, features: List[torch.Tensor]) -> Dict[str, Dict[int, torch.Tensor]]:
         bm = self.base
