@@ -295,7 +295,9 @@ def _tp_segment_backward_kernel(
         tl.store(grad_h_ptr + n * (D * D * K) + r * K + c, acc[r] * scale, mask=c_mask)
 
 
-BLOCK_C = 32
+def _block_c(d: int, backward: bool) -> int:
+    """Channels per program, each program being a single warp."""
+    return 64 if backward and d > 1 else 32
 
 
 class EquivariantMessage(torch.autograd.Function):
@@ -322,11 +324,12 @@ class EquivariantMessage(torch.autograd.Function):
                 outputs.append(h_g.new_zeros(h_g.shape))
                 continue
             out = torch.empty((index.n_atoms, d, d, K), device=h_g.device, dtype=h_g.dtype)
-            _tp_segment_kernel[(index.n_atoms, triton.cdiv(K, BLOCK_C))](
+            block_c = _block_c(d, backward=False)
+            _tp_segment_kernel[(index.n_atoms, triton.cdiv(K, block_c))](
                 B_dict[group.padded_l][:, : group.L].contiguous(), *r_args, coords,
                 coords.shape[1], *_r_offsets(group.r_offsets), h_g.contiguous(),
                 index.neighbors, index.segments, out, K, scale / d**0.5, **r_kwargs,
-                L=group.L, D=d, BLOCK_C=BLOCK_C, num_warps=1,
+                L=group.L, D=d, BLOCK_C=block_c, num_warps=1,
             )
             outputs.append(out)
         ctx.groups, ctx.index, ctx.scale = groups, index, scale
@@ -344,7 +347,7 @@ class EquivariantMessage(torch.autograd.Function):
         E, NC = coords.shape
         r_args, r_kwargs = ctx.radial.args()
 
-        n_blocks = max(triton.cdiv(g.K, BLOCK_C) for g in groups)
+        n_blocks = max(triton.cdiv(g.K, _block_c(g.d, backward=True)) for g in groups)
         grad_coords = coords.new_zeros((n_blocks, E, NC))
         grad_B = {key: torch.zeros_like(B) for key, B in B_dict.items()}
         grad_h = []
@@ -353,7 +356,8 @@ class EquivariantMessage(torch.autograd.Function):
             if K == 0:
                 grad_h.append(torch.zeros_like(h_g))
                 continue
-            blocks = triton.cdiv(K, BLOCK_C)
+            block_c = _block_c(d, backward=True)
+            blocks = triton.cdiv(K, block_c)
             grad_h_g = torch.empty_like(h_g)
             grad_B_g = coords.new_zeros((blocks, E, L, d * d))
             _tp_segment_backward_kernel[(index.n_atoms, blocks)](
@@ -361,7 +365,7 @@ class EquivariantMessage(torch.autograd.Function):
                 *_r_offsets(group.r_offsets), G.contiguous(), h_g.contiguous(),
                 index.neighbors, index.segments, grad_h_g, grad_coords, grad_B_g,
                 E, K, ctx.scale / d**0.5, **r_kwargs,
-                L=L, D=d, BLOCK_C=BLOCK_C, num_warps=1,
+                L=L, D=d, BLOCK_C=block_c, num_warps=1,
             )
             grad_h.append(grad_h_g)
             grad_B[group.padded_l][:, :L] += grad_B_g.sum(0)
