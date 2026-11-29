@@ -397,12 +397,13 @@ def _density_radial(
 
 @triton.jit
 def _density_segment_kernel(
-    Y_ptr, T_ptr, n_a, n_b, stride_a, stride_b, x_max, p_ptr, q_ptr, col0, W_ptr,
-    neighbors_ptr, segments_ptr, out_ptr, K,
+    Y_ptr, Y_stride, T_ptr, n_a, n_b, stride_a, stride_b, x_max, p_ptr, q_ptr, P_stride,
+    col0, W_ptr, neighbors_ptr, segments_ptr, out_ptr, K,
     STRIDE_C: tl.constexpr, STRIDE_Q: tl.constexpr, ONE_D: tl.constexpr,
     M: tl.constexpr, MP: tl.constexpr, BLOCK_C: tl.constexpr,
 ):
-    """out[n, m, c] = sum_{e in segment n} Y[e, m] R[e, col0 + c] W[neighbor, c]"""
+    """out[n, m, c] = sum_{e in segment n} Y[e, m] R[e, col0 + c] W[neighbor, c], with
+    the coordinates of R at p[e] (and q[e]); Y, p and q are strided by row."""
     n = tl.program_id(0)
     c = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
     c_mask = c < K
@@ -414,25 +415,28 @@ def _density_segment_kernel(
     for e in range(start, end):
         nbr = tl.load(neighbors_ptr + e)
         R, _, _ = _density_radial(
-            tl.load(p_ptr + e), tl.load(q_ptr + e), col0 + c, c_mask, T_ptr, n_a, n_b,
-            stride_a, stride_b, x_max, STRIDE_C, STRIDE_Q, ONE_D, False,
+            tl.load(p_ptr + e * P_stride), tl.load(q_ptr + e * P_stride), col0 + c,
+            c_mask, T_ptr, n_a, n_b, stride_a, stride_b, x_max, STRIDE_C, STRIDE_Q,
+            ONE_D, False,
         )
         W = tl.load(W_ptr + nbr * K + c, mask=c_mask, other=0.0)
-        Y = tl.load(Y_ptr + e * M + m, mask=m_mask, other=0.0)
+        Y = tl.load(Y_ptr + e * Y_stride + m, mask=m_mask, other=0.0)
         acc += Y[:, None] * (R * W)[None, :]
     tl.store(out_ptr + n * (M * K) + m[:, None] * K + c[None, :], acc, mask=m_mask[:, None] & c_mask[None, :])
 
 
 @triton.jit
 def _density_edge_backward_kernel(
-    Y_ptr, T_ptr, n_a, n_b, stride_a, stride_b, x_max, p_ptr, q_ptr, col0, W_ptr, G_ptr,
-    centers_ptr, neighbors_ptr, grad_Y_ptr, grad_p_ptr, grad_q_ptr, count_ptr, E, K,
+    Y_ptr, Y_stride, T_ptr, n_a, n_b, stride_a, stride_b, x_max, p_ptr, q_ptr, P_stride,
+    col0, W_ptr, G_ptr, centers_ptr, neighbors_ptr, grad_Y_ptr, grad_p_ptr, grad_q_ptr,
+    count_ptr, K,
     STRIDE_C: tl.constexpr, STRIDE_Q: tl.constexpr, ONE_D: tl.constexpr,
     M: tl.constexpr, MP: tl.constexpr, EDGES_PER_PROGRAM: tl.constexpr,
     BLOCK_C: tl.constexpr,
 ):
-    """Gradients of ``_density_segment_kernel`` with respect to Y and the coordinates,
-    for the first ``count`` edges. BLOCK_C must cover all K channels."""
+    """Gradients of ``_density_segment_kernel`` for the first ``count`` edges, laid
+    out as Y, p and q; those with respect to p and q are added to the existing ones.
+    BLOCK_C must cover all K channels."""
     m = tl.arange(0, MP)
     m_mask = m < M
     c = tl.arange(0, BLOCK_C)
@@ -447,19 +451,26 @@ def _density_edge_backward_kernel(
         ctr = tl.load(centers_ptr + e)
         nbr = tl.load(neighbors_ptr + e)
         R, d1, d2 = _density_radial(
-            tl.load(p_ptr + e), tl.load(q_ptr + e), col0 + c, c_mask, T_ptr, n_a, n_b,
-            stride_a, stride_b, x_max, STRIDE_C, STRIDE_Q, ONE_D, True,
+            tl.load(p_ptr + e * P_stride), tl.load(q_ptr + e * P_stride), col0 + c,
+            c_mask, T_ptr, n_a, n_b, stride_a, stride_b, x_max, STRIDE_C, STRIDE_Q,
+            ONE_D, True,
         )
         W = tl.load(W_ptr + nbr * K + c, mask=c_mask, other=0.0)
-        Y = tl.load(Y_ptr + e * M + m, mask=m_mask, other=0.0)
+        Y = tl.load(Y_ptr + e * Y_stride + m, mask=m_mask, other=0.0)
         G = tl.load(
             G_ptr + ctr * (M * K) + m[:, None] * K + c[None, :],
             mask=m_mask[:, None] & c_mask[None, :], other=0.0,
         )
         grad_R = tl.sum(Y[:, None] * G, axis=0) * W
-        tl.store(grad_Y_ptr + e * M + m, tl.sum((R * W)[None, :] * G, axis=1), mask=m_mask & valid)
-        tl.store(grad_p_ptr + e, tl.sum(grad_R * d1), mask=valid)
-        tl.store(grad_q_ptr + e, tl.sum(grad_R * d2), mask=valid)
+        tl.store(
+            grad_Y_ptr + e * Y_stride + m, tl.sum((R * W)[None, :] * G, axis=1),
+            mask=m_mask & valid,
+        )
+        gp = grad_p_ptr + e * P_stride
+        tl.store(gp, tl.load(gp) + tl.sum(grad_R * d1), mask=valid)
+        if not ONE_D:
+            gq = grad_q_ptr + e * P_stride
+            tl.store(gq, tl.load(gq) + tl.sum(grad_R * d2), mask=valid)
 
 
 def _density_table_args(table):
@@ -469,6 +480,33 @@ def _density_table_args(table):
         return args, {"STRIDE_C": table.stride(2), "STRIDE_Q": table.stride(1), "ONE_D": True}
     args = (table, table.shape[0], table.shape[1], table.stride(0), table.stride(1), X_MAX)
     return args, {"STRIDE_C": table.stride(3), "STRIDE_Q": table.stride(2), "ONE_D": False}
+
+
+def _density_forward(index: EdgeIndex, table, col0: int, Y, p, q, W):
+    """Strided views Y [E, M], p and q [E] (q unused with a 1D table)."""
+    M, K = Y.shape[1], W.shape[1]
+    out = torch.empty((index.n_atoms, M, K), device=Y.device, dtype=Y.dtype)
+    block_c = min(32, _next_pow2(K))
+    t_args, t_kwargs = _density_table_args(table)
+    _density_segment_kernel[(index.n_atoms, triton.cdiv(K, block_c))](
+        Y, Y.stride(0), *t_args, p, q, p.stride(0), col0, W, index.neighbors,
+        index.segments, out, K, **t_kwargs, M=M, MP=_next_pow2(M), BLOCK_C=block_c,
+        num_warps=1,
+    )
+    return out
+
+
+def _density_backward(index: EdgeIndex, table, col0: int, Y, p, q, W, G, grad_Y, grad_p, grad_q):
+    """Gradients into views laid out as Y, p and q; those of p and q are added."""
+    M, K = Y.shape[1], W.shape[1]
+    t_args, t_kwargs = _density_table_args(table)
+    edges_per_program = 4
+    _density_edge_backward_kernel[(triton.cdiv(len(Y), edges_per_program),)](
+        Y, Y.stride(0), *t_args, p, q, p.stride(0), col0, W, G.contiguous(),
+        index.centers, index.neighbors, grad_Y, grad_p, grad_q, index.segments[-1:], K,
+        **t_kwargs, M=M, MP=_next_pow2(M), EDGES_PER_PROGRAM=edges_per_program,
+        BLOCK_C=_next_pow2(K), num_warps=1,
+    )
 
 
 class Density(torch.autograd.Function):
@@ -481,33 +519,54 @@ class Density(torch.autograd.Function):
     def forward(ctx, index: EdgeIndex, table, col0: int, Y, x, s, W):
         Y, x, W = Y.contiguous(), x.contiguous(), W.contiguous()
         s = x if s is None else s.contiguous()
-        M, K = Y.shape[1], W.shape[1]
-        out = torch.empty((index.n_atoms, M, K), device=Y.device, dtype=Y.dtype)
-        block_c = min(32, _next_pow2(K))
-        t_args, t_kwargs = _density_table_args(table)
-        _density_segment_kernel[(index.n_atoms, triton.cdiv(K, block_c))](
-            Y, *t_args, x, s, col0, W, index.neighbors, index.segments,
-            out, K, **t_kwargs, M=M, MP=_next_pow2(M), BLOCK_C=block_c, num_warps=1,
-        )
         ctx.index, ctx.col0, ctx.one_d = index, col0, table.dim() == 3
         ctx.save_for_backward(table, Y, x, s, W)
-        return out
+        return _density_forward(index, table, col0, Y, x, s, W)
 
     @staticmethod
     def backward(ctx, G):
         table, Y, x, s, W = ctx.saved_tensors
-        E, M = Y.shape
-        K = W.shape[1]
         grad_Y = torch.zeros_like(Y)
         grad_x = torch.zeros_like(x)
         grad_s = torch.zeros_like(s)
-        t_args, t_kwargs = _density_table_args(table)
-        edges_per_program = 4
-        _density_edge_backward_kernel[(triton.cdiv(E, edges_per_program),)](
-            Y, *t_args, x, s, ctx.col0, W, G.contiguous(),
-            ctx.index.centers, ctx.index.neighbors, grad_Y, grad_x, grad_s,
-            ctx.index.segments[-1:], E, K,
-            **t_kwargs, M=M, MP=_next_pow2(M), EDGES_PER_PROGRAM=edges_per_program,
-            BLOCK_C=_next_pow2(K), num_warps=1,
-        )
+        _density_backward(ctx.index, table, ctx.col0, Y, x, s, W, G, grad_Y, grad_x, grad_s)
         return None, None, None, grad_Y, grad_x, None if ctx.one_d else grad_s, None
+
+
+class InvariantDensity(torch.autograd.Function):
+    """The densities of all orders l of the first message-passing layer, read in
+    place from the spherical harmonics ``sh`` [E, NSH] and the coordinates ``coords``
+    [E, NC] (see ``EquivariantMessage``), with the constant weights ``W[l]``; R_l
+    comes from the radial table of order l at column ``offsets[l]``."""
+
+    @staticmethod
+    def forward(ctx, index: EdgeIndex, radial: RadialTables, offsets: List[int], sh, coords, *W):
+        sh, coords = sh.contiguous(), coords.contiguous()
+        W = [w.contiguous() for w in W]
+        outputs = [
+            _density_forward(index, *_density_inputs(radial, offsets, l, sh, coords), w)
+            for l, w in enumerate(W)  # noqa: E741
+        ]
+        ctx.index, ctx.radial, ctx.offsets = index, radial, offsets
+        ctx.save_for_backward(sh, coords, *W)
+        return tuple(outputs)
+
+    @staticmethod
+    def backward(ctx, *grad_outputs):
+        sh, coords, *W = ctx.saved_tensors
+        grad_sh = torch.zeros_like(sh)
+        grad_coords = torch.zeros_like(coords)
+        for l, (w, G) in enumerate(zip(W, grad_outputs)):  # noqa: E741
+            table, col0, Y, p, q = _density_inputs(ctx.radial, ctx.offsets, l, sh, coords)
+            _, _, gY, gp, gq = _density_inputs(ctx.radial, ctx.offsets, l, grad_sh, grad_coords)
+            _density_backward(ctx.index, table, col0, Y, p, q, w, G, gY, gp, gq)
+        return (None, None, None, grad_sh, grad_coords, *[None] * len(W))
+
+
+def _density_inputs(radial: RadialTables, offsets: List[int], l: int, sh, coords):  # noqa: E741
+    """Table, column, Y_l and the coordinates of order l, as views of sh and coords."""
+    Y = sh[:, l * l : (l + 1) ** 2]
+    if (radial.one_d >> l) & 1:
+        t = coords[:, 2 + l]
+        return radial.table_1d, offsets[l], Y, t, t
+    return radial.table_2d, offsets[l], Y, coords[:, 0], coords[:, 1]
