@@ -12,6 +12,7 @@ the tensor product in one pass, and the residual is added by the second GEMM.
 """
 
 import math
+import os
 
 import torch
 import triton
@@ -178,3 +179,49 @@ def fold_cg_weights(iteration, group: int, d: int):
     W_in = lin_in.linear_layer.weight * norm.weight[None, :] * lin_in.n_feat_in ** (-0.5)
     W_out = lin_out.linear_layer.weight * lin_out.n_feat_in ** (-0.5) / math.sqrt(d)
     return W_in.T.detach().contiguous(), W_out.T.detach().contiguous(), norm.eps
+
+
+_CHAIN = None
+
+
+def _chain_extension():
+    """The CUDA kernels of ``CGChain``, compiled on first use."""
+    global _CHAIN
+    if _CHAIN is None:
+        from torch.utils.cpp_extension import load
+
+        source = os.path.join(os.path.dirname(__file__), "cg_chain.cu")
+        _CHAIN = load("space_cg_chain", [source], extra_cuda_cflags=["-O3"])
+    return _CHAIN
+
+
+def chain_supported(X: torch.Tensor, W_in: torch.Tensor) -> bool:
+    """Whether ``CGChain`` handles these features and weights: float32 on CUDA, with
+    d = 1 or 3, 64 channels and 128 hidden ones."""
+    return (
+        X.is_cuda and X.dtype == torch.float32 and X.shape[1] in (1, 3)
+        and tuple(W_in.shape[-2:]) == (64, 128)
+    )
+
+
+class CGChain(torch.autograd.Function):
+    """``CGIteration`` applied with the weights W_in[t], W_out[t] for t = 0..NT-1, in
+    one CUDA kernel that keeps the features of an atom in registers; only the inputs
+    of the iterations are saved for the backward pass, which recomputes the rest."""
+
+    @staticmethod
+    def forward(ctx, X, W_in, W_out, W_in_t, W_out_t, eps: float):
+        X = X.contiguous()
+        Xs = X.new_empty((W_in.shape[0],) + X.shape)
+        Y = torch.empty_like(X)
+        _chain_extension().forward(X, W_in, W_out, Xs, Y, eps)
+        ctx.save_for_backward(X, Xs, W_in, W_in_t, W_out_t)
+        ctx.eps = eps
+        return Y
+
+    @staticmethod
+    def backward(ctx, G):
+        X, Xs, W_in, W_in_t, W_out_t = ctx.saved_tensors
+        dX = torch.empty_like(X)
+        _chain_extension().backward(X, Xs, G.contiguous(), W_in, W_in_t, W_out_t, dX, ctx.eps)
+        return dX, None, None, None, None, None

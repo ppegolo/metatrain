@@ -12,7 +12,7 @@ from ..modules.tensor_product import (
     uncouple_features_all,
 )
 from .edges import EdgeFeatures, NeighborCounts, PairGeometry, spherical_harmonics_scale
-from .node import CGIteration, fold_cg_weights
+from .node import CGChain, CGIteration, chain_supported, fold_cg_weights
 from .message import EdgeIndex, EquivariantMessage, GroupSpec, InvariantDensity, RadialTables
 from .radial import (
     build_pair_radial_table,
@@ -139,6 +139,12 @@ class FastSPACE(torch.nn.Module):
             ]
             for cg in [base_model.cg_iterator, *base_model.generalized_cg_iterators]
         ]
+        # the same weights stacked over the iterations of an iterator, and transposed,
+        # for CGChain
+        self.use_cuda_chain = True
+        self.chain_weights = [
+            [_stack_chain(block, g) for g in range(len(self.groups))] for block in self.cg_weights
+        ]
         # the CG iterations of the smaller groups run on a side stream, concurrently
         # with those of the largest one
         sizes = [g.d * g.d * g.K for g in self.groups]
@@ -175,6 +181,10 @@ class FastSPACE(torch.nn.Module):
                 for groups in block
             ]
             for block in self.cg_weights
+        ]
+        self.chain_weights = [
+            [None if w is None else tuple(fn(t) for t in w[:4]) + (w[4],) for w in groups]
+            for groups in self.chain_weights
         ]
         for tables in self.radial_tables:
             tables.table_2d = fn(tables.table_2d)
@@ -399,6 +409,9 @@ class FastSPACE(torch.nn.Module):
         return features, h
 
     def _cg_chain(self, block: int, group: int, X):
+        chain = self.chain_weights[block][group]
+        if self.use_cuda_chain and chain is not None and chain_supported(X, chain[0]):
+            return CGChain.apply(X, *chain)
         for weights in self.cg_weights[block]:
             if weights[group] is not None:
                 X = CGIteration.apply(X, *weights[group])
@@ -422,6 +435,20 @@ class FastSPACE(torch.nn.Module):
         for name, f in llf.items():
             return_dict[f"{name}__llf"] = {l: t for l, t in enumerate(f)}  # noqa: E741
         return return_dict
+
+
+def _stack_chain(block, group: int):
+    """(W_in, W_out, W_in^T, W_out^T, eps) of the iterations of one CG iterator for one
+    feature group, stacked over the iterations, or None if they do not share eps."""
+    weights = [iteration[group] for iteration in block]
+    if any(w is None for w in weights) or len({w[2] for w in weights}) != 1:
+        return None
+    W_in = torch.stack([w[0] for w in weights])
+    W_out = torch.stack([w[1] for w in weights])
+    return (
+        W_in, W_out, W_in.transpose(1, 2).contiguous(), W_out.transpose(1, 2).contiguous(),
+        weights[0][2],
+    )
 
 
 def _cutoff(values, cutoff, width: float):
