@@ -7,12 +7,11 @@ from ..modules.adaptive_cutoff import (
     DEFAULT_MIN_PROBE_CUTOFF,
     get_gaussian_cutoff_weights,
 )
-from ..modules.precomputations import get_cartesian_vectors
 from ..modules.tensor_product import (
     couple_features_all,
-    tensor_product,
     uncouple_features_all,
 )
+from .node import CGIteration, fold_cg_weights
 from .message import Density, EdgeIndex, EquivariantMessage, GroupSpec, RadialTables
 from .radial import build_radial_table, build_radial_table_1d, z_ranges
 
@@ -39,11 +38,13 @@ class FastSPACE(torch.nn.Module):
         self.base = base_model
         self.cuda_graphs = cuda_graphs
         self.graphs: Dict[Tuple[int, int], Tuple[Any, List[Tuple[str, int]]]] = {}
-        self.node_update = _node_update
+        self.message_update = _message_update
+        self.message_input = _message_input
         self.pair_geometry = _pair_geometry
         self.edge_features = _edge_features
         if compile:
-            self.node_update = torch.compile(_node_update, dynamic=False)
+            self.message_update = torch.compile(_message_update, dynamic=False)
+            self.message_input = torch.compile(_message_input, dynamic=False)
             self.pair_geometry = torch.compile(_pair_geometry, dynamic=True)
             self.edge_features = torch.compile(_edge_features, dynamic=True)
         dtype = next(base_model.parameters()).dtype
@@ -104,11 +105,29 @@ class FastSPACE(torch.nn.Module):
                 )
             )
         self.B_keys = sorted(set(base_model.padded_l_list))
+        # per CG iterator (invariant layer first), iteration and group
+        self.cg_weights = [
+            [
+                [
+                    fold_cg_weights(iteration, g, group.d) if group.K > 0 else None
+                    for g, group in enumerate(self.groups)
+                ]
+                for iteration in cg.cg_iterations
+            ]
+            for cg in [base_model.cg_iterator, *base_model.generalized_cg_iterators]
+        ]
         self.message_scalings = [
             float(mp.message_scaling) for mp in base_model.equivariant_message_passers
         ]
 
     def _apply(self, fn, recurse=True):
+        self.cg_weights = [
+            [
+                [None if w is None else (fn(w[0]), fn(w[1]), w[2]) for w in groups]
+                for groups in block
+            ]
+            for block in self.cg_weights
+        ]
         for tables in self.radial_tables:
             tables.table_2d = fn(tables.table_2d)
             tables.table_1d = fn(tables.table_1d)
@@ -248,14 +267,10 @@ class FastSPACE(torch.nn.Module):
         )
         passers = list(bm.equivariant_message_passers)
         next_passers = passers + [None]
-        features, h = self.node_update(
-            bm.cg_iterator, features, None, None, next_passers[0]
-        )
+        features, h = self._node_update(0, features, None, None, next_passers[0])
 
         B = self.angular_factors(sh)
-        for layer, (mp, cg) in enumerate(
-            zip(passers, bm.generalized_cg_iterators), start=1
-        ):
+        for layer, mp in enumerate(passers, start=1):
             pooled = EquivariantMessage.apply(
                 self.groups,
                 index,
@@ -266,12 +281,28 @@ class FastSPACE(torch.nn.Module):
                 *B,
                 *h,
             )
-            features, h = self.node_update(
-                cg, features, mp, list(pooled), next_passers[layer]
+            features, h = self._node_update(
+                layer, features, mp, list(pooled), next_passers[layer]
             )
 
         features = couple_features_all(features, U_dict, bm.l_max, bm.padded_l_list)
         return self._heads(features)
+
+    def _node_update(
+        self, block: int, features, mp, pooled: Optional[List[torch.Tensor]], next_mp
+    ):
+        """Per-atom part of a layer: residual message update, the CG iterations of
+        iterator ``block``, and the normalized, linearly transformed input of the next
+        message-passing layer."""
+        if pooled is not None:
+            features = self.message_update(mp, features, pooled)
+        for weights in self.cg_weights[block]:
+            features = [
+                f if w is None else CGIteration.apply(f, *w)
+                for f, w in zip(features, weights)
+            ]
+        h = None if next_mp is None else self.message_input(next_mp, features)
+        return features, h
 
     def _heads(self, features: List[torch.Tensor]) -> Dict[str, Dict[int, torch.Tensor]]:
         bm = self.base
@@ -316,8 +347,14 @@ def _pair_geometry(
     width: float,
 ):
     """Pair vectors, distances, and (adaptive) pair cutoffs, as in ``Precomputer``."""
-    vectors = get_cartesian_vectors(
-        positions, cells, cell_shifts, centers, neighbors, structure_pairs
+    cell = cells[structure_pairs]
+    shifts = cell_shifts.to(cells.dtype)
+    vectors = (
+        positions[neighbors]
+        - positions[centers]
+        + shifts[:, 0:1] * cell[:, 0]
+        + shifts[:, 1:2] * cell[:, 1]
+        + shifts[:, 2:3] * cell[:, 2]
     )
     r = torch.sqrt((vectors**2).sum(dim=-1))
     if num_neighbors_adaptive is None:
@@ -382,24 +419,13 @@ def _linear_list(linear_list, features: List[torch.Tensor]) -> List[torch.Tensor
     return [_linear(lin, f) for lin, f in zip(linear_list.linears, features, strict=True)]
 
 
-def _cg_iteration(iteration, features: List[torch.Tensor]) -> List[torch.Tensor]:
-    h = _linear_list(iteration.linear_in, iteration.rmsnorm(features))
-    h = _linear_list(iteration.linear_out, tensor_product(h, h))
-    return [f + o for f, o in zip(features, h, strict=True)]
+def _message_update(mp, features: List[torch.Tensor], pooled: List[torch.Tensor]):
+    out = _linear_list(mp.linear_out, pooled)
+    return [fi + fo for fi, fo in zip(features, out, strict=True)]
 
 
-def _node_update(cg, features, mp, pooled: Optional[List[torch.Tensor]], next_mp):
-    """Per-atom part of a layer: residual message update, the CG iterations, and the
-    normalized, linearly transformed input of the next message-passing layer."""
-    if pooled is not None:
-        out = _linear_list(mp.linear_out, pooled)
-        features = [fi + fo for fi, fo in zip(features, out, strict=True)]
-    for iteration in cg.cg_iterations:
-        features = _cg_iteration(iteration, features)
-    h = None
-    if next_mp is not None:
-        h = _linear_list(next_mp.linear_in, next_mp.rmsnorm(features))
-    return features, h
+def _message_input(mp, features: List[torch.Tensor]) -> List[torch.Tensor]:
+    return _linear_list(mp.linear_in, mp.rmsnorm(features))
 
 
 def make_fast(
