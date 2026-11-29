@@ -164,18 +164,30 @@ def _load_rows(ptr, N: tl.constexpr, K, c, c_mask):
 
 
 @triton.jit
-def _angular(sh_ptr, U_ptr, L: tl.constexpr, P2: tl.constexpr):
+def _load_U(U_ptr, L: tl.constexpr, P2: tl.constexpr):
+    """The entries U[ab, l^2 + m] used for orders l < L, at P2 l^2 + ab (2l + 1) + m."""
+    Ut = ()
+    for l in tl.static_range(L):
+        for ab in tl.static_range(P2):
+            for m in tl.static_range(2 * l + 1):
+                Ut = Ut + (tl.load(U_ptr + ab * P2 + l * l + m),)
+    return Ut
+
+
+@triton.jit
+def _angular(sh_ptr, Ut, L: tl.constexpr, P2: tl.constexpr):
     """Angular factors of one edge, B[l * P2 + ab] = sum_m Y[l^2 + m] U[ab, l^2 + m]
-    for l < L, with U [P2, P2] the compact-basis image of the spherical harmonics."""
+    for l < L, with U [P2, P2] the compact-basis image of the spherical harmonics,
+    given as by ``_load_U``."""
     B = ()
     for l in tl.static_range(L):
         Y = ()
         for m in tl.static_range(2 * l + 1):
             Y = Y + (tl.load(sh_ptr + l * l + m),)
         for ab in tl.static_range(P2):
-            b = Y[0] * tl.load(U_ptr + ab * P2 + l * l)
+            b = Y[0] * Ut[P2 * l * l + ab * (2 * l + 1)]
             for m in tl.static_range(1, 2 * l + 1):
-                b += Y[m] * tl.load(U_ptr + ab * P2 + l * l + m)
+                b += Y[m] * Ut[P2 * l * l + ab * (2 * l + 1) + m]
             B = B + (b,)
     return B
 
@@ -197,13 +209,14 @@ def _tp_segment_kernel(
     start = tl.load(segments_ptr + n)
     end = tl.load(segments_ptr + n + 1)
 
+    Ut = _load_U(U_ptr, L, D * D)
     acc = _zeros(D * D, BLOCK_C, out_ptr.dtype.element_ty)
     for e in range(start, end):
         src = tl.load(neighbors_ptr + e)
         x = tl.load(coords_ptr + e * NC)
         s = tl.load(coords_ptr + e * NC + 1)
         F = _load_rows(F_ptr + src * (D * D * K), D * D, K, c, c_mask)
-        B = _angular(sh_ptr + e * NSH, U_ptr, L, D * D)
+        B = _angular(sh_ptr + e * NSH, Ut, L, D * D)
         R = ()
         for l in tl.static_range(L):
             R_l, _, _ = _radial(
@@ -259,6 +272,7 @@ def _tp_segment_backward_kernel(
     start = tl.load(segments_ptr + n)
     end = tl.load(segments_ptr + n + 1)
     H = _load_rows(H_ptr + n * (D * D * K), D * D, K, c, c_mask)
+    Ut = _load_U(U_ptr, L, D * D)
 
     acc = _zeros(D * D, BLOCK_C, grad_h_ptr.dtype.element_ty)
     for e in range(start, end):
@@ -266,7 +280,7 @@ def _tp_segment_backward_kernel(
         x = tl.load(coords_ptr + e * NC)
         s = tl.load(coords_ptr + e * NC + 1)
         G = _load_rows(G_ptr + i * (D * D * K), D * D, K, c, c_mask)
-        B = _angular(sh_ptr + e * NSH, U_ptr, L, D * D)
+        B = _angular(sh_ptr + e * NSH, Ut, L, D * D)
         dM = ()
         for a in tl.static_range(D):
             for b in tl.static_range(D):
@@ -295,18 +309,31 @@ def _tp_segment_backward_kernel(
             else:
                 grad_x += grad_R * d1
                 grad_s += grad_R * d2
-            gB = ()
-            for ab in tl.static_range(D * D):
-                g = tl.sum(R_l * dM[ab]) * scale
-                if l % 2 == 1:
-                    g = -g
-                gB = gB + (g,)
-            for m in tl.static_range(2 * l + 1):
-                g = gB[0] * tl.load(U_ptr + l * l + m)
-                for ab in tl.static_range(1, D * D):
-                    g += gB[ab] * tl.load(U_ptr + ab * D * D + l * l + m)
-                y_ptr = grad_sh_ptr + e * NSH + l * l + m
-                tl.store(y_ptr, tl.load(y_ptr) + g)
+            # grad Y[l^2 + m] = sum_ab U[ab, l^2 + m] sum_c R_l dM[ab]: with few channels
+            # per thread, contracting with U before reducing over channels saves
+            # reductions; with many, reducing first saves multiplications
+            if BLOCK_C <= 64:
+                for m in tl.static_range(2 * l + 1):
+                    V = Ut[D * D * l * l + m] * dM[0]
+                    for ab in tl.static_range(1, D * D):
+                        V += Ut[D * D * l * l + ab * (2 * l + 1) + m] * dM[ab]
+                    g = tl.sum(R_l * V) * scale
+                    if l % 2 == 1:
+                        g = -g
+                    y_ptr = grad_sh_ptr + e * NSH + l * l + m
+                    tl.store(y_ptr, tl.load(y_ptr) + g)
+            else:
+                gB = ()
+                for ab in tl.static_range(D * D):
+                    gB = gB + (tl.sum(R_l * dM[ab]) * scale,)
+                for m in tl.static_range(2 * l + 1):
+                    g = gB[0] * Ut[D * D * l * l + m]
+                    for ab in tl.static_range(1, D * D):
+                        g += gB[ab] * Ut[D * D * l * l + ab * (2 * l + 1) + m]
+                    if l % 2 == 1:
+                        g = -g
+                    y_ptr = grad_sh_ptr + e * NSH + l * l + m
+                    tl.store(y_ptr, tl.load(y_ptr) + g)
         x_ptr = grad_coords_ptr + e * NC
         tl.store(x_ptr, tl.load(x_ptr) + tl.sum(grad_x) * scale)
         tl.store(x_ptr + 1, tl.load(x_ptr + 1) + tl.sum(grad_s) * scale)
