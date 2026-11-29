@@ -216,29 +216,53 @@ def _table_row(
         + col[:, None] * STRIDE_C + q[None, :] * STRIDE_Q
     )
     mask = (c_mask & (x < x_max))[:, None]
-    f00, fu00, fv00, fuv00 = _load_node(ptr, mask)
-    f10, fu10, fv10, fuv10 = _load_node(ptr + stride_u, mask)
-    f01, fu01, fv01, fuv01 = _load_node(ptr + stride_s, mask)
-    f11, fu11, fv11, fuv11 = _load_node(ptr + stride_u + stride_s, mask)
-
-    # combine along u first, for both s nodes, then along s
-    a0 = pu0 * f00 + mu0 * fu00 + pu1 * f10 + mu1 * fu10
-    b0 = pu0 * fv00 + mu0 * fuv00 + pu1 * fv10 + mu1 * fuv10
-    a1 = pu0 * f01 + mu0 * fu01 + pu1 * f11 + mu1 * fu11
-    b1 = pu0 * fv01 + mu0 * fuv01 + pu1 * fv11 + mu1 * fuv11
-    value = pv0 * a0 + mv0 * b0 + pv1 * a1 + mv1 * b1
     if GRADS:
         dpu0, dmu0, dpu1, dmu1 = _hermite_derivative_weights(t)
-        dpv0, dmv0, dpv1, dmv1 = _hermite_derivative_weights(w)
-        dmu0, dmu1, dmv0, dmv1 = dmu0 * hu, dmu1 * hu, dmv0 * hs, dmv1 * hs
-        da0 = dpu0 * f00 + dmu0 * fu00 + dpu1 * f10 + dmu1 * fu10
-        db0 = dpu0 * fv00 + dmu0 * fuv00 + dpu1 * fv10 + dmu1 * fuv10
-        da1 = dpu0 * f01 + dmu0 * fu01 + dpu1 * f11 + dmu1 * fu11
-        db1 = dpu0 * fv01 + dmu0 * fuv01 + dpu1 * fv11 + dmu1 * fuv11
-        d_dx = (pv0 * da0 + mv0 * db0 + pv1 * da1 + mv1 * db1) * (inv_hu / (1.0 + x))
-        d_ds = (dpv0 * a0 + dmv0 * b0 + dpv1 * a1 + dmv1 * b1) * inv_hs
-        return value, d_dx, d_ds
-    return value, value, value
+        dmu0, dmu1 = dmu0 * hu, dmu1 * hu
+    if s >= 1.0:
+        # on the s = 1 edge of the table, the bicubic reduces to a cubic in u of the
+        # two nodes there
+        edge = T_ptr + iu.to(tl.int32) * stride_u + (n_s - 1) * stride_s
+        if GRADS:
+            q = tl.arange(0, 4)
+            edge = edge + col[:, None] * STRIDE_C + q[None, :] * STRIDE_Q
+            f0, fu0, fv0, fuv0 = _load_node(edge, mask)
+            f1, fu1, fv1, fuv1 = _load_node(edge + stride_u, mask)
+            value = pu0 * f0 + mu0 * fu0 + pu1 * f1 + mu1 * fu1
+            d_dx = (dpu0 * f0 + dmu0 * fu0 + dpu1 * f1 + dmu1 * fu1) * (inv_hu / (1.0 + x))
+            d_ds = pu0 * fv0 + mu0 * fuv0 + pu1 * fv1 + mu1 * fuv1
+        else:
+            q2 = tl.arange(0, 2)
+            edge = edge + col[:, None] * STRIDE_C + q2[None, :] * STRIDE_Q
+            f0, fu0 = tl.split(tl.load(edge, mask=mask, other=0.0))
+            f1, fu1 = tl.split(tl.load(edge + stride_u, mask=mask, other=0.0))
+            value = pu0 * f0 + mu0 * fu0 + pu1 * f1 + mu1 * fu1
+            d_dx = value
+            d_ds = value
+    else:
+        f00, fu00, fv00, fuv00 = _load_node(ptr, mask)
+        f10, fu10, fv10, fuv10 = _load_node(ptr + stride_u, mask)
+        f01, fu01, fv01, fuv01 = _load_node(ptr + stride_s, mask)
+        f11, fu11, fv11, fuv11 = _load_node(ptr + stride_u + stride_s, mask)
+
+        # combine along u first, for both s nodes, then along s
+        a0 = pu0 * f00 + mu0 * fu00 + pu1 * f10 + mu1 * fu10
+        b0 = pu0 * fv00 + mu0 * fuv00 + pu1 * fv10 + mu1 * fuv10
+        a1 = pu0 * f01 + mu0 * fu01 + pu1 * f11 + mu1 * fu11
+        b1 = pu0 * fv01 + mu0 * fuv01 + pu1 * fv11 + mu1 * fuv11
+        value = pv0 * a0 + mv0 * b0 + pv1 * a1 + mv1 * b1
+        d_dx = value
+        d_ds = value
+        if GRADS:
+            dpv0, dmv0, dpv1, dmv1 = _hermite_derivative_weights(w)
+            dmv0, dmv1 = dmv0 * hs, dmv1 * hs
+            da0 = dpu0 * f00 + dmu0 * fu00 + dpu1 * f10 + dmu1 * fu10
+            db0 = dpu0 * fv00 + dmu0 * fuv00 + dpu1 * fv10 + dmu1 * fuv10
+            da1 = dpu0 * f01 + dmu0 * fu01 + dpu1 * f11 + dmu1 * fu11
+            db1 = dpu0 * fv01 + dmu0 * fuv01 + dpu1 * fv11 + dmu1 * fuv11
+            d_dx = (pv0 * da0 + mv0 * db0 + pv1 * da1 + mv1 * db1) * (inv_hu / (1.0 + x))
+            d_ds = (dpv0 * a0 + dmv0 * b0 + dpv1 * a1 + dmv1 * b1) * inv_hs
+    return value, d_dx, d_ds
 
 
 @triton.jit
