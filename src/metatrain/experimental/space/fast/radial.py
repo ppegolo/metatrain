@@ -1,5 +1,5 @@
 import copy
-from typing import List
+from typing import List, Tuple
 
 import torch
 import triton
@@ -15,27 +15,28 @@ def radial_mlps(base_model) -> List[torch.nn.Module]:
     return [p.radial_basis_mlp for p in passers]
 
 
+def _mlp(sequential, h):
+    # SiLU written out, since nested forward-mode AD does not support F.silu
+    for layer in sequential:
+        if isinstance(layer, torch.nn.SiLU):
+            h = h * torch.sigmoid(h)
+        else:
+            h = layer(h)
+    return h
+
+
 def _radial_function(base_model):
     """g(x, s) = concatenation over layers and l of MLP_l(phi_l(x) * s)."""
     spliner = base_model.precomputer.spliner
     n_max_l = base_model.precomputer.n_max_l
     mlps = radial_mlps(base_model)
 
-    def mlp_l(sequential, h):
-        # SiLU written out, since nested forward-mode AD does not support F.silu
-        for layer in sequential:
-            if isinstance(layer, torch.nn.SiLU):
-                h = h * torch.sigmoid(h)
-            else:
-                h = layer(h)
-        return h
-
     def g(x, s):
         phi = spliner.compute(x) * s.unsqueeze(1)
         phi_l = torch.split(phi, n_max_l, dim=1)
         return torch.cat(
             [
-                mlp_l(mlp.radial_mlps[str(l)], phi_l[l])
+                _mlp(mlp.radial_mlps[str(l)], phi_l[l])
                 for mlp in mlps
                 for l in range(len(n_max_l))  # noqa: E741
             ],
@@ -80,6 +81,52 @@ def build_radial_table(base_model, n_u: int, n_s: int):
     (f, fx), (fs, fxs) = jvp(g_du, (x, s), (zeros, torch.ones_like(x)))
     table = torch.stack([f, fx, fs, fxs], dim=1)
     return table.reshape(n_u, n_s, 4, -1)
+
+
+def z_ranges(base_model, n_samples: int = 100001) -> List[Tuple[float, float]]:
+    """Range of z = phi_l(x) s over x in [0, X_MAX) and s in [0, 1], for each l whose
+    radial MLP has a single input; (0, 0) for the others."""
+    pc = base_model.precomputer
+    x = torch.linspace(0.0, X_MAX, n_samples, dtype=torch.float64)[:-1]
+    spliner = copy.deepcopy(pc.spliner).to(torch.float64)
+    phi = torch.split(spliner.compute(x.to(pc.lengthscales.device)), pc.n_max_l, dim=1)
+    ranges = []
+    for n, phi_l in zip(pc.n_max_l, phi):
+        if n != 1:
+            ranges.append((0.0, 0.0))
+            continue
+        lo, hi = min(0.0, phi_l.min().item()), max(0.0, phi_l.max().item())
+        margin = 1e-3 * (hi - lo)
+        ranges.append((lo - margin, hi + margin))
+    return ranges
+
+
+@torch.no_grad()
+def build_radial_table_1d(base_model, n_z: int):
+    """Tabulate the radial MLPs that have a single input, z = phi_l(x) s, and their
+    derivative, on a uniform grid in t = (z - z_min_l) / (z_max_l - z_min_l), in
+    float64.
+
+    :return: table of shape [n_z, 2, C] holding (g, dg/dt), with the channels of these
+        l over all layers, in order
+    """
+    ranges = z_ranges(base_model)
+    base_model = copy.deepcopy(base_model).to(torch.float64)
+    device = base_model.precomputer.lengthscales.device
+    t = torch.linspace(0.0, 1.0, n_z, dtype=torch.float64, device=device).unsqueeze(1)
+    columns = []
+    for mlp in radial_mlps(base_model):
+        for l, n in enumerate(base_model.precomputer.n_max_l):  # noqa: E741
+            if n != 1:
+                continue
+            lo, hi = ranges[l]
+
+            def g(t, l=l, lo=lo, hi=hi):
+                return _mlp(mlp.radial_mlps[str(l)], lo + (hi - lo) * t)
+
+            f, ft = jvp(g, (t,), (torch.ones_like(t),))
+            columns.append(torch.stack([f, ft], dim=1))
+    return torch.cat(columns, dim=2)
 
 
 def _hermite(t):
@@ -192,3 +239,25 @@ def _table_row(
         d_ds = (dpv0 * a0 + dmv0 * b0 + dpv1 * a1 + dmv1 * b1) * inv_hs
         return value, d_dx, d_ds
     return value, value, value
+
+
+@triton.jit
+def _table_1d_row(T_ptr, t, col, c_mask, n_z, stride_z, STRIDE_C: tl.constexpr,
+                  STRIDE_Q: tl.constexpr, GRADS: tl.constexpr):
+    """g(t)[col] for one edge, and with GRADS also dg/dt, from a [n_z, 2, C] table."""
+    inv_h = n_z - 1.0
+    v = t * inv_h
+    iz = tl.minimum(tl.maximum(tl.floor(v), 0.0), n_z - 2.0)
+    w = v - iz
+    p0, m0, p1, m1 = _hermite_weights(w)
+    m0, m1 = m0 / inv_h, m1 / inv_h
+    q = tl.arange(0, 2)
+    ptr = T_ptr + iz.to(tl.int32) * stride_z + col[:, None] * STRIDE_C + q[None, :] * STRIDE_Q
+    f0, ft0 = tl.split(tl.load(ptr, mask=c_mask[:, None], other=0.0))
+    f1, ft1 = tl.split(tl.load(ptr + stride_z, mask=c_mask[:, None], other=0.0))
+    value = p0 * f0 + m0 * ft0 + p1 * f1 + m1 * ft1
+    if GRADS:
+        dp0, dm0, dp1, dm1 = _hermite_derivative_weights(w)
+        d_dt = (dp0 * f0 + dm0 / inv_h * ft0 + dp1 * f1 + dm1 / inv_h * ft1) * inv_h
+        return value, d_dt
+    return value, value
