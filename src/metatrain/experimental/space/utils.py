@@ -77,7 +77,9 @@ def systems_to_batch(
     positions = torch.cat(positions_list, dim=0)
     species = torch.cat(species_list, dim=0)
     cells = torch.stack(cells_list, dim=0)
-    n_atoms = torch.tensor(n_atoms_list, device=device, dtype=torch.int64)
+    n_atoms = torch.cat(
+        [torch.full((1,), n, device=device, dtype=torch.int64) for n in n_atoms_list]
+    )
     pairs = torch.cat(edge_index_list, dim=0)
     cell_shifts = torch.cat(cell_shifts_list, dim=0)
     centers = torch.cat(centers_list, dim=0)
