@@ -46,9 +46,7 @@ def _matmul_components(U, V, D: tl.constexpr):
 
 
 @triton.jit
-def _inverse_rms2(X_ptr, a, a_mask, eps, D2: tl.constexpr, K, BK: tl.constexpr):
-    k = tl.arange(0, BK)
-    X = _load_rows_2d(X_ptr, a, a_mask, D2, K, k, k < K)
+def _inverse_rms2(X, eps, D2: tl.constexpr, K):
     ss = tl.sum(X[0] * X[0], axis=1)
     for r in tl.static_range(1, D2):
         ss += tl.sum(X[r] * X[r], axis=1)
@@ -57,13 +55,21 @@ def _inverse_rms2(X_ptr, a, a_mask, eps, D2: tl.constexpr, K, BK: tl.constexpr):
 
 @triton.jit
 def _tp_forward_kernel(
-    X_ptr, U_ptr, P_ptr, N, K, K2, eps,
+    X_ptr, U_ptr, P_ptr, Y_ptr, N, K, K2, eps,
     D: tl.constexpr, BA: tl.constexpr, BK: tl.constexpr, BK2: tl.constexpr,
 ):
-    """P = r^2 (U U)"""
+    """P = r^2 (U U), and Y = X, to which the output GEMM adds P @ W_out"""
     a = tl.program_id(0) * BA + tl.arange(0, BA)
     a_mask = a < N
-    r2 = _inverse_rms2(X_ptr, a, a_mask, eps, D * D, K, BK)
+    k = tl.arange(0, BK)
+    k_mask = k < K
+    X = _load_rows_2d(X_ptr, a, a_mask, D * D, K, k, k_mask)
+    r2 = _inverse_rms2(X, eps, D * D, K)
+    for r in tl.static_range(D * D):
+        tl.store(
+            Y_ptr + a[:, None] * (D * D * K) + r * K + k[None, :], X[r],
+            mask=a_mask[:, None] & k_mask[None, :],
+        )
     c = tl.arange(0, BK2)
     c_mask = c < K2
     U = _load_rows_2d(U_ptr, a, a_mask, D * D, K2, c, c_mask)
@@ -83,7 +89,10 @@ def _tp_backward_kernel(
     the residual one."""
     a = tl.program_id(0) * BA + tl.arange(0, BA)
     a_mask = a < N
-    r2 = _inverse_rms2(X_ptr, a, a_mask, eps, D * D, K, BK)
+    k = tl.arange(0, BK)
+    k_mask = k < K
+    X = _load_rows_2d(X_ptr, a, a_mask, D * D, K, k, k_mask)
+    r2 = _inverse_rms2(X, eps, D * D, K)
     c = tl.arange(0, BK2)
     c_mask = c < K2
     mask = a_mask[:, None] & c_mask[None, :]
@@ -105,9 +114,6 @@ def _tp_backward_kernel(
             )
 
     coef = -2.0 * r2 * r2 * sigma / (D * D * K)
-    k = tl.arange(0, BK)
-    k_mask = k < K
-    X = _load_rows_2d(X_ptr, a, a_mask, D * D, K, k, k_mask)
     G = _load_rows_2d(G_ptr, a, a_mask, D * D, K, k, k_mask)
     for r in tl.static_range(D * D):
         tl.store(
@@ -133,15 +139,16 @@ class CGIteration(torch.autograd.Function):
         X = X.contiguous()
         U = X.view(-1, K) @ W_in
         P = torch.empty_like(U)
+        Y = torch.empty_like(X)
         grid, BA, num_warps = _launch(d, N, K2)
         _tp_forward_kernel[grid](
-            X, U, P, N, K, K2, eps, D=d, BA=BA, BK=_next_pow2(K), BK2=_next_pow2(K2),
+            X, U, P, Y, N, K, K2, eps, D=d, BA=BA, BK=_next_pow2(K), BK2=_next_pow2(K2),
             num_warps=num_warps,
         )
-        Y = torch.addmm(X.view(-1, K), P, W_out)
+        Y.view(-1, K).addmm_(P, W_out)
         ctx.save_for_backward(X, U, W_in, W_out)
         ctx.eps = eps
-        return Y.view(X.shape)
+        return Y
 
     @staticmethod
     def backward(ctx, G):
@@ -157,8 +164,8 @@ class CGIteration(torch.autograd.Function):
             X, G, U, GW, dU, G2, N, K, K2, ctx.eps, D=d, BA=BA, BK=_next_pow2(K),
             BK2=_next_pow2(K2), num_warps=num_warps,
         )
-        dX = torch.addmm(G2.view(-1, K), dU, W_in.T)
-        return dX.view(X.shape), None, None, None
+        G2.view(-1, K).addmm_(dU, W_in.T)
+        return G2, None, None, None
 
 
 def fold_cg_weights(iteration, group: int, d: int):
