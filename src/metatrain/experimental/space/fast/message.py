@@ -601,6 +601,122 @@ class Density(torch.autograd.Function):
         return None, None, None, grad_Y, grad_x, None if ctx.one_d else grad_s, None
 
 
+@triton.jit
+def _pick(l: tl.constexpr, a0, a1, a2, a3):
+    if l == 0:
+        return a0
+    elif l == 1:
+        return a1
+    elif l == 2:
+        return a2
+    else:
+        return a3
+
+
+@triton.jit
+def _density_kernel(
+    sh_ptr, NSH, T2_ptr, n_u, n_s, stride_u, stride_s, x_max, T1_ptr, n_z, stride_z,
+    stride_pair, coords_ptr, NC, r_off0, r_off1, r_off2, r_off3, W0_ptr, W1_ptr, W2_ptr,
+    W3_ptr, K0, K1, K2, K3, neighbors_ptr, segments_ptr, out0_ptr, out1_ptr, out2_ptr,
+    out3_ptr,
+    S2C: tl.constexpr, S2Q: tl.constexpr, S1C: tl.constexpr, S1Q: tl.constexpr,
+    ONE_D: tl.constexpr, PAIR: tl.constexpr, L: tl.constexpr, BLOCK_C: tl.constexpr,
+):
+    """out_l[n, m, c] = sum_{e in segment n} Y[e, l^2 + m] R_l[e, r_off_l + c]
+    W_l[neighbor[e], c] for all orders l < L, with K_l channels each."""
+    n = tl.program_id(0)
+    c = tl.arange(0, BLOCK_C)
+    start = tl.load(segments_ptr + n)
+    end = tl.load(segments_ptr + n + 1)
+    acc = _zeros(L * L, BLOCK_C, out0_ptr.dtype.element_ty)
+    for e in range(start, end):
+        nbr = tl.load(neighbors_ptr + e)
+        x = tl.load(coords_ptr + e * NC)
+        s = tl.load(coords_ptr + e * NC + 1)
+        delta = ()
+        for l in tl.static_range(L):
+            K_l = _pick(l, K0, K1, K2, K3)
+            c_mask = c < K_l
+            R, _, _ = _radial(
+                l, _r_offset(l, r_off0, r_off1, r_off2, r_off3) + c, c_mask,
+                coords_ptr + e * NC, x, s, T2_ptr, n_u, n_s, stride_u, stride_s, x_max,
+                T1_ptr, n_z, stride_z, stride_pair, S2C, S2Q, S1C, S1Q, ONE_D, PAIR, False,
+            )
+            W = tl.load(_pick(l, W0_ptr, W1_ptr, W2_ptr, W3_ptr) + nbr * K_l + c, mask=c_mask, other=0.0)
+            RW = R * W
+            for m in tl.static_range(2 * l + 1):
+                delta = delta + (tl.load(sh_ptr + e * NSH + l * l + m) * RW,)
+        acc = _add(acc, delta)
+    for l in tl.static_range(L):
+        K_l = _pick(l, K0, K1, K2, K3)
+        out = _pick(l, out0_ptr, out1_ptr, out2_ptr, out3_ptr) + n * ((2 * l + 1) * K_l)
+        for m in tl.static_range(2 * l + 1):
+            tl.store(out + m * K_l + c, acc[l * l + m], mask=c < K_l)
+
+
+@triton.jit
+def _density_backward_kernel(
+    sh_ptr, NSH, T2_ptr, n_u, n_s, stride_u, stride_s, x_max, T1_ptr, n_z, stride_z,
+    stride_pair, coords_ptr, NC, r_off0, r_off1, r_off2, r_off3, W0_ptr, W1_ptr, W2_ptr,
+    W3_ptr, K0, K1, K2, K3, centers_ptr, neighbors_ptr, count_ptr, G0_ptr, G1_ptr, G2_ptr,
+    G3_ptr, grad_sh_ptr, grad_coords_ptr,
+    S2C: tl.constexpr, S2Q: tl.constexpr, S1C: tl.constexpr, S1Q: tl.constexpr,
+    ONE_D: tl.constexpr, PAIR: tl.constexpr, L: tl.constexpr,
+    EDGES_PER_PROGRAM: tl.constexpr, BLOCK_C: tl.constexpr,
+):
+    """Backward of ``_density_kernel`` for the first ``count`` edges, which only
+    depend on the gradients G_l of the densities of their center; the gradients of the
+    edges are written (not added) to grad_sh and grad_coords."""
+    c = tl.arange(0, BLOCK_C)
+    count = tl.load(count_ptr)
+    if tl.program_id(0) * EDGES_PER_PROGRAM >= count:
+        return
+    for t in range(EDGES_PER_PROGRAM):
+        e = tl.program_id(0) * EDGES_PER_PROGRAM + t
+        valid = e < count
+        e = tl.minimum(e, count - 1)
+        ctr = tl.load(centers_ptr + e)
+        nbr = tl.load(neighbors_ptr + e)
+        x = tl.load(coords_ptr + e * NC)
+        s = tl.load(coords_ptr + e * NC + 1)
+        grad_x = tl.zeros((BLOCK_C,), dtype=coords_ptr.dtype.element_ty)
+        grad_s = tl.zeros((BLOCK_C,), dtype=coords_ptr.dtype.element_ty)
+        for l in tl.static_range(L):
+            K_l = _pick(l, K0, K1, K2, K3)
+            c_mask = c < K_l
+            G = _load_rows(
+                _pick(l, G0_ptr, G1_ptr, G2_ptr, G3_ptr) + ctr * ((2 * l + 1) * K_l),
+                2 * l + 1, K_l, c, c_mask,
+            )
+            R, d1, d2 = _radial(
+                l, _r_offset(l, r_off0, r_off1, r_off2, r_off3) + c, c_mask,
+                coords_ptr + e * NC, x, s, T2_ptr, n_u, n_s, stride_u, stride_s, x_max,
+                T1_ptr, n_z, stride_z, stride_pair, S2C, S2Q, S1C, S1Q, ONE_D, PAIR, True,
+            )
+            W = tl.load(_pick(l, W0_ptr, W1_ptr, W2_ptr, W3_ptr) + nbr * K_l + c, mask=c_mask, other=0.0)
+            RW = R * W
+            grad_R = tl.load(sh_ptr + e * NSH + l * l) * G[0]
+            tl.store(grad_sh_ptr + e * NSH + l * l, tl.sum(RW * G[0]), mask=valid)
+            for m in tl.static_range(1, 2 * l + 1):
+                grad_R += tl.load(sh_ptr + e * NSH + l * l + m) * G[m]
+                tl.store(grad_sh_ptr + e * NSH + l * l + m, tl.sum(RW * G[m]), mask=valid)
+            grad_R = grad_R * W
+            if PAIR:
+                grad_x += grad_R * d1
+            elif (ONE_D >> l) & 1:
+                tl.store(grad_coords_ptr + e * NC + 2 + l, tl.sum(grad_R * d1), mask=valid)
+            else:
+                grad_x += grad_R * d1
+                grad_s += grad_R * d2
+        tl.store(grad_coords_ptr + e * NC, tl.sum(grad_x), mask=valid)
+        if not PAIR:
+            tl.store(grad_coords_ptr + e * NC + 1, tl.sum(grad_s), mask=valid)
+
+
+def _list4(values):
+    return list(values) + [values[0]] * (4 - len(values))
+
+
 class InvariantDensity(torch.autograd.Function):
     """The densities of all orders l of the first message-passing layer, read in
     place from the spherical harmonics ``sh`` [E, NSH] and the coordinates ``coords``
@@ -611,12 +727,16 @@ class InvariantDensity(torch.autograd.Function):
     def forward(ctx, index: EdgeIndex, radial: RadialTables, offsets: List[int], sh, coords, *W):
         sh, coords = sh.contiguous(), coords.contiguous()
         W = [w.contiguous() for w in W]
+        K = [w.shape[1] for w in W]
         outputs = [
-            _density_forward(
-                index, *_density_inputs(radial, offsets, l, sh, coords), w, radial.pair
-            )
-            for l, w in enumerate(W)  # noqa: E741
+            w.new_empty((index.n_atoms, 2 * l + 1, k)) for l, (w, k) in enumerate(zip(W, K))  # noqa: E741
         ]
+        r_args, r_kwargs = radial.args()
+        _density_kernel[(index.n_atoms,)](
+            sh, sh.shape[1], *r_args, coords, coords.shape[1], *_r_offsets(offsets),
+            *_list4(W), *_list4(K), index.neighbors, index.segments, *_list4(outputs),
+            **r_kwargs, L=len(W), BLOCK_C=_next_pow2(max(K)), num_warps=_density_warps(K),
+        )
         ctx.index, ctx.radial, ctx.offsets = index, radial, offsets
         ctx.save_for_backward(sh, coords, *W)
         return tuple(outputs)
@@ -624,15 +744,23 @@ class InvariantDensity(torch.autograd.Function):
     @staticmethod
     def backward(ctx, *grad_outputs):
         sh, coords, *W = ctx.saved_tensors
+        K = [w.shape[1] for w in W]
         grad_sh = torch.zeros_like(sh)
         grad_coords = torch.zeros_like(coords)
-        for l, (w, G) in enumerate(zip(W, grad_outputs)):  # noqa: E741
-            table, col0, Y, p, q = _density_inputs(ctx.radial, ctx.offsets, l, sh, coords)
-            _, _, gY, gp, gq = _density_inputs(ctx.radial, ctx.offsets, l, grad_sh, grad_coords)
-            _density_backward(
-                ctx.index, table, col0, Y, p, q, w, G, gY, gp, gq, ctx.radial.pair
-            )
+        r_args, r_kwargs = ctx.radial.args()
+        edges_per_program = 4
+        _density_backward_kernel[(triton.cdiv(len(sh), edges_per_program),)](
+            sh, sh.shape[1], *r_args, coords, coords.shape[1], *_r_offsets(ctx.offsets),
+            *_list4(W), *_list4(K), ctx.index.centers, ctx.index.neighbors,
+            ctx.index.segments[-1:], *_list4([g.contiguous() for g in grad_outputs]),
+            grad_sh, grad_coords, **r_kwargs, L=len(W), EDGES_PER_PROGRAM=edges_per_program,
+            BLOCK_C=_next_pow2(max(K)), num_warps=1,
+        )
         return (None, None, None, grad_sh, grad_coords, *[None] * len(W))
+
+
+def _density_warps(K: List[int]) -> int:
+    return max(1, min(4, _next_pow2(max(K)) // 32))
 
 
 def _density_inputs(radial: RadialTables, offsets: List[int], l: int, sh, coords):  # noqa: E741
