@@ -41,11 +41,12 @@ class FastSPACE(torch.nn.Module):
         cuda_graphs: bool = False,
         n_z: int = 4096,
         n_r: int = 2048,
+        atomic_types: Optional[List[int]] = None,
     ) -> None:
         super().__init__()
         self.base = base_model
         self.cuda_graphs = cuda_graphs
-        self.graphs: Dict[Tuple[int, int], Tuple[Any, List[Tuple[str, int]]]] = {}
+        self.graphs: Dict[Tuple[int, int, int], Tuple[Any, List[Tuple[str, int]]]] = {}
         self.message_update = _message_update
         self.message_input = _message_input
         self.pair_geometry = _pair_geometry
@@ -76,10 +77,19 @@ class FastSPACE(torch.nn.Module):
         # with a fixed cutoff, x and s are functions of r for each pair of atomic types
         self.pair = base_model.precomputer.num_neighbors_adaptive is None
         self.type_index = base_model.species_to_species_index
+        self.pair_types = list(base_model.atomic_types)
+        if self.pair and atomic_types is not None:
+            # tables only for the pairs of these types; other types map to -1
+            self.pair_types = list(atomic_types)
+            self.type_index = torch.full_like(self.type_index, -1)
+            for i, z in enumerate(self.pair_types):
+                self.type_index[z] = i
         if self.pair:
             # the quadratic and cubic coefficients, which carry little of the value and
             # of the derivative, are stored in half precision with float32 models
-            c01, c23 = cubic_coefficients(build_pair_radial_table(base_model, n_r))
+            c01, c23 = cubic_coefficients(
+                build_pair_radial_table(base_model, n_r, self.pair_types)
+            )
             low = torch.float16 if dtype == torch.float32 else dtype
             self.radial_offsets = [sum(k_max_l[:l]) for l in range(l_max + 1)]  # noqa: E741
             self.radial_tables = [
@@ -239,10 +249,24 @@ class FastSPACE(torch.nn.Module):
         U_dict = bm.U_dict = {
             k: U.to(device=device, dtype=dtype) for k, U in bm.U_dict.items()
         }
+        if self.pair and (not self.cuda_graphs or self._new_graph(batch)):
+            if bool((self.type_index[batch["species"]] < 0).any()):
+                raise ValueError(
+                    f"the fast model has radial tables for the atomic types "
+                    f"{self.pair_types} only"
+                )
         if self.cuda_graphs:
             return self._graphed_outputs(batch)
         index, sh, coords = self.precompute(batch)
         return self._outputs(batch["species"], index, sh, coords)
+
+    def _graph_key(self, batch: Dict[str, torch.Tensor]) -> Tuple[int, int, int]:
+        n_pairs = len(batch["center_indices"])
+        pairs = 64 * math.ceil(2 ** (math.ceil(16 * math.log2(n_pairs + 1)) / 16) / 64)
+        return (len(batch["species"]), pairs, len(batch["cells"]))
+
+    def _new_graph(self, batch: Dict[str, torch.Tensor]) -> bool:
+        return self._graph_key(batch) not in self.graphs
 
     def _graphed_outputs(self, batch: Dict[str, torch.Tensor]):
         """``forward`` replayed from a CUDA graph, without synchronizing with the
@@ -250,9 +274,9 @@ class FastSPACE(torch.nn.Module):
         the candidate pairs, sorted with the rejected and padding ones after the
         segments of all atoms, where the kernels never read them."""
         species = batch["species"]
-        n_atoms, n_pairs = len(species), len(batch["center_indices"])
-        pairs = 64 * math.ceil(2 ** (math.ceil(16 * math.log2(n_pairs + 1)) / 16) / 64)
-        pad = pairs - n_pairs
+        key = self._graph_key(batch)
+        n_atoms, pairs = key[0], key[1]
+        pad = pairs - len(batch["center_indices"])
 
         def padded(name: str, fill: int):
             t = batch[name]
@@ -267,7 +291,6 @@ class FastSPACE(torch.nn.Module):
             padded("structure_pairs", 0),
             species,
         )
-        key = (n_atoms, pairs, len(batch["cells"]))
         if key not in self.graphs:
             output_keys: List[Tuple[str, int]] = []
 
@@ -320,7 +343,7 @@ class FastSPACE(torch.nn.Module):
             self.sh_scale,
             self.base.l_max,
             pc.cutoff_width,
-            (self.type_index, len(self.base.atomic_types), pc.r_cut) if self.pair else None,
+            (self.type_index, len(self.pair_types), pc.r_cut) if self.pair else None,
         )
         return index, sh, coords
 
@@ -328,7 +351,7 @@ class FastSPACE(torch.nn.Module):
         """Index of the pair of atomic types of each edge, with a fixed cutoff."""
         if not self.pair:
             return None
-        n_types = len(self.base.atomic_types)
+        n_types = len(self.pair_types)
         index = self.type_index[center_types] * n_types + self.type_index[neighbor_types]
         return index.to(self.sh_scale.dtype)
 
@@ -568,12 +591,16 @@ def make_fast(
     cuda_graphs: bool = False,
     n_z: int = 4096,
     n_r: int = 2048,
+    atomic_types: Optional[List[int]] = None,
 ):
     """Switch a trained SPACE model to the fast inference path, in place.
 
     The parameters are frozen: only gradients with respect to positions (and cell)
-    are needed for forces and stresses.
+    are needed for forces and stresses. With a fixed cutoff, ``atomic_types`` limits
+    the radial tables, built per pair of types, to the systems with these types.
     """
     model.requires_grad_(False)
-    model.module = FastSPACE(model.module.module, n_u, n_s, compile, cuda_graphs, n_z, n_r)
+    model.module = FastSPACE(
+        model.module.module, n_u, n_s, compile, cuda_graphs, n_z, n_r, atomic_types
+    )
     return model
