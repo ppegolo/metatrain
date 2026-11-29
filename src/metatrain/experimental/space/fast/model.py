@@ -360,15 +360,37 @@ def _pair_geometry(
     if num_neighbors_adaptive is None:
         return vectors, r, r_cut * torch.ones_like(r)
 
+    step = width / 4.0
     probe_cutoffs = torch.arange(
-        DEFAULT_MIN_PROBE_CUTOFF, r_cut, width / 4.0, device=r.device, dtype=r.dtype
+        DEFAULT_MIN_PROBE_CUTOFF, r_cut, step, device=r.device, dtype=r.dtype
     )
-    weights = _cutoff(r.unsqueeze(0), probe_cutoffs.unsqueeze(1), width)
-    effective_num_neighbors = torch.zeros(
-        (len(probe_cutoffs), n_atoms), device=r.device, dtype=r.dtype
-    ).index_add_(1, centers, weights)
+    n_probes = len(probe_cutoffs)
+    # The cutoff function of probe c is 1 for c >= r + width and 0 for c <= r, so
+    # only the four probes after the first one above r are evaluated; the probes
+    # from the fifth on count 1, through a cumulative sum over probes.
+    first = torch.clamp(
+        torch.floor((r - DEFAULT_MIN_PROBE_CUTOFF) / step).long() + 1, min=0
+    )
+    band = first.unsqueeze(1) + torch.arange(4, device=r.device)
+    weights = _cutoff(
+        r.unsqueeze(1), probe_cutoffs[band.clamp(max=n_probes - 1)], width
+    )
+    weights = torch.where(band < n_probes, weights, 0.0)
+    rows = centers.unsqueeze(1) * n_probes
+    effective = torch.zeros(n_atoms * n_probes, device=r.device, dtype=r.dtype)
+    effective.index_add_(
+        0, (rows + band.clamp(max=n_probes - 1)).reshape(-1), weights.reshape(-1)
+    )
+    full = first + 4
+    ones = torch.zeros(n_atoms * n_probes, device=r.device, dtype=r.dtype)
+    ones.index_add_(
+        0, centers * n_probes + full.clamp(max=n_probes - 1), (full < n_probes).to(r.dtype)
+    )
+    effective_num_neighbors = effective.view(n_atoms, n_probes) + torch.cumsum(
+        ones.view(n_atoms, n_probes), dim=1
+    )
     cutoff_weights = get_gaussian_cutoff_weights(
-        effective_num_neighbors.T, num_neighbors_adaptive
+        effective_num_neighbors, num_neighbors_adaptive
     )
     atomic_cutoffs = probe_cutoffs @ cutoff_weights.T
     pair_cutoffs = (atomic_cutoffs[centers] + atomic_cutoffs[neighbors]) / 2.0
