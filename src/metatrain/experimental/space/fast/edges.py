@@ -284,3 +284,201 @@ def spherical_harmonics_scale(module) -> torch.Tensor:
             )
             scale.append(abs(float(F[l * (l + 1) // 2 + abs(m)])) / exact)
     return torch.tensor(scale, dtype=torch.float64)
+
+
+@triton.jit
+def _neighbor_counts_kernel(
+    r_ptr, segments_ptr, probes_ptr, counts_ptr, P, width,
+    PP: tl.constexpr, BLOCK: tl.constexpr,
+):
+    """counts[n, p] = sum over the candidate pairs of atom n of cutoff(r, probe_p)"""
+    n = tl.program_id(0)
+    start = tl.load(segments_ptr + n)
+    end = tl.load(segments_ptr + n + 1)
+    p = tl.arange(0, PP)
+    probes = tl.load(probes_ptr + p, mask=p < P, other=0.0)
+    acc = tl.zeros((PP,), dtype=counts_ptr.dtype.element_ty)
+    for e0 in range(start, end, BLOCK):
+        e = e0 + tl.arange(0, BLOCK)
+        r = tl.load(r_ptr + e, mask=e < end, other=1e30)
+        w, _ = _cutoff(r[:, None], probes[None, :], width)
+        acc += tl.sum(w, axis=0)
+    tl.store(counts_ptr + n * P + p, acc, mask=p < P)
+
+
+@triton.jit
+def _neighbor_counts_backward_kernel(
+    r_ptr, segments_ptr, probes_ptr, grad_counts_ptr, grad_r_ptr, P, width,
+    PP: tl.constexpr, BLOCK: tl.constexpr,
+):
+    n = tl.program_id(0)
+    start = tl.load(segments_ptr + n)
+    end = tl.load(segments_ptr + n + 1)
+    p = tl.arange(0, PP)
+    probes = tl.load(probes_ptr + p, mask=p < P, other=0.0)
+    g = tl.load(grad_counts_ptr + n * P + p, mask=p < P, other=0.0)
+    for e0 in range(start, end, BLOCK):
+        e = e0 + tl.arange(0, BLOCK)
+        r = tl.load(r_ptr + e, mask=e < end, other=1e30)
+        _, dw = _cutoff(r[:, None], probes[None, :], width)
+        tl.store(grad_r_ptr + e, tl.sum(dw * g[None, :], axis=1), mask=e < end)
+
+
+class NeighborCounts(torch.autograd.Function):
+    """Effective number of neighbors [N, P] of each atom at each probe cutoff, the sum
+    of the cutoff function over its candidate pairs, which are
+    ``segments[n]:segments[n + 1]``: the candidate pairs must be sorted by center."""
+
+    @staticmethod
+    def forward(ctx, r, segments, probes, width: float):
+        N, P = len(segments) - 1, len(probes)
+        counts = r.new_empty((N, P))
+        PP = 1 << (P - 1).bit_length()
+        _neighbor_counts_kernel[(N,)](r, segments, probes, counts, P, width, PP=PP, BLOCK=32)
+        ctx.save_for_backward(r, segments, probes)
+        ctx.width = width
+        return counts
+
+    @staticmethod
+    def backward(ctx, grad_counts):
+        r, segments, probes = ctx.saved_tensors
+        N, P = len(segments) - 1, len(probes)
+        grad_r = torch.zeros_like(r)
+        PP = 1 << (P - 1).bit_length()
+        _neighbor_counts_backward_kernel[(N,)](
+            r, segments, probes, grad_counts.contiguous(), grad_r, P, ctx.width,
+            PP=PP, BLOCK=32,
+        )
+        return grad_r, None, None, None
+
+
+@triton.jit
+def _pair_vector(p, mask, n_atoms, positions_ptr, cells_ptr, shifts_ptr, centers_ptr,
+                 neighbors_ptr, structures_ptr):
+    """Vector from center to neighbor of candidate pairs p, and whether they are real
+    pairs rather than padding (center n_atoms), whose vector is a unit vector."""
+    c = tl.load(centers_ptr + p, mask=mask, other=n_atoms)
+    valid = mask & (c < n_atoms)
+    c = tl.minimum(c, n_atoms - 1)
+    n = tl.load(neighbors_ptr + p, mask=valid, other=0)
+    s = tl.load(structures_ptr + p, mask=valid, other=0)
+    v = ()
+    for k in tl.static_range(3):
+        vk = tl.load(positions_ptr + n * 3 + k, mask=valid, other=0.0) - tl.load(
+            positions_ptr + c * 3 + k, mask=valid, other=0.0
+        )
+        for a in tl.static_range(3):
+            shift = tl.load(shifts_ptr + p * 3 + a, mask=valid, other=0).to(vk.dtype)
+            vk += shift * tl.load(cells_ptr + s * 9 + a * 3 + k, mask=valid, other=0.0)
+        v = v + (tl.where(valid, vk, 1.0 if k == 0 else 0.0),)
+    return v, valid, n, s
+
+
+@triton.jit
+def _pair_geometry_kernel(
+    positions_ptr, cells_ptr, shifts_ptr, centers_ptr, neighbors_ptr, structures_ptr,
+    vectors_ptr, r_ptr, C, n_atoms, BLOCK: tl.constexpr,
+):
+    p = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = p < C
+    v, _, _, _ = _pair_vector(
+        p, mask, n_atoms, positions_ptr, cells_ptr, shifts_ptr, centers_ptr,
+        neighbors_ptr, structures_ptr,
+    )
+    for k in tl.static_range(3):
+        tl.store(vectors_ptr + p * 3 + k, v[k], mask=mask)
+    tl.store(r_ptr + p, tl.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]), mask=mask)
+
+
+@triton.jit
+def _pair_geometry_backward_kernel(
+    positions_ptr, cells_ptr, shifts_ptr, centers_ptr, neighbors_ptr, structures_ptr,
+    segments_ptr, grad_vectors_ptr, grad_r_ptr, grad_positions_ptr, grad_cells_ptr,
+    n_atoms, BLOCK: tl.constexpr,
+):
+    """One program per atom, over its candidate pairs: the gradient of the center is
+    accumulated in registers, those of the neighbors and cells are added atomically."""
+    atom = tl.program_id(0)
+    start = tl.load(segments_ptr + atom)
+    end = tl.load(segments_ptr + atom + 1)
+    # all pairs of an atom are in its structure: the gradients of its position and of
+    # the cell are accumulated over them
+    g_center = _zeros_vec(3, BLOCK, grad_positions_ptr.dtype.element_ty)
+    g_cell = _zeros_vec(9, BLOCK, grad_positions_ptr.dtype.element_ty)
+    structure = tl.load(structures_ptr + start, mask=start < end, other=0)
+    for p0 in range(start, end, BLOCK):
+        p = p0 + tl.arange(0, BLOCK)
+        mask = p < end
+        v, valid, n, s = _pair_vector(
+            p, mask, n_atoms, positions_ptr, cells_ptr, shifts_ptr, centers_ptr,
+            neighbors_ptr, structures_ptr,
+        )
+        r = tl.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+        g_r = tl.load(grad_r_ptr + p, mask=valid, other=0.0) / r
+        shift = ()
+        for a in tl.static_range(3):
+            shift = shift + (tl.load(shifts_ptr + p * 3 + a, mask=valid, other=0).to(g_r.dtype),)
+        new_center = ()
+        new_cell = ()
+        for k in tl.static_range(3):
+            g = tl.load(grad_vectors_ptr + p * 3 + k, mask=valid, other=0.0) + g_r * v[k]
+            g = tl.where(valid, g, 0.0)
+            tl.atomic_add(grad_positions_ptr + n * 3 + k, g, mask=valid)
+            new_center = new_center + (g_center[k] + g,)
+        for a in tl.static_range(3):
+            for k in tl.static_range(3):
+                g = tl.load(grad_vectors_ptr + p * 3 + k, mask=valid, other=0.0) + g_r * v[k]
+                new_cell = new_cell + (g_cell[a * 3 + k] + tl.where(valid, shift[a] * g, 0.0),)
+        g_center = new_center
+        g_cell = new_cell
+    for k in tl.static_range(3):
+        tl.atomic_add(grad_positions_ptr + atom * 3 + k, -tl.sum(g_center[k]))
+    if start < end:
+        for i in tl.static_range(9):
+            tl.atomic_add(grad_cells_ptr + structure * 9 + i, tl.sum(g_cell[i]))
+
+
+@triton.jit
+def _zeros_vec(N: tl.constexpr, BLOCK: tl.constexpr, dtype: tl.constexpr):
+    out = ()
+    for _ in tl.static_range(N):
+        out = out + (tl.zeros((BLOCK,), dtype=dtype),)
+    return out
+
+
+class PairGeometry(torch.autograd.Function):
+    """Vectors [C, 3] and distances [C] of the candidate pairs, sorted by center, with
+    ``segments`` the start of each atom's pairs; pairs with center ``len(positions)``
+    are padding, with a unit vector."""
+
+    @staticmethod
+    def forward(ctx, positions, cells, shifts, centers, neighbors, structures, segments):
+        C, N = len(centers), len(positions)
+        positions, cells = positions.contiguous(), cells.contiguous()
+        shifts, centers = shifts.contiguous(), centers.contiguous()
+        neighbors, structures = neighbors.contiguous(), structures.contiguous()
+        vectors = positions.new_empty((C, 3))
+        r = positions.new_empty((C,))
+        _pair_geometry_kernel[(triton.cdiv(C, 256),)](
+            positions, cells, shifts, centers, neighbors, structures, vectors, r, C, N,
+            BLOCK=256,
+        )
+        ctx.save_for_backward(positions, cells, shifts, centers, neighbors, structures, segments)
+        return vectors, r
+
+    @staticmethod
+    def backward(ctx, grad_vectors, grad_r):
+        positions, cells, shifts, centers, neighbors, structures, segments = ctx.saved_tensors
+        N = len(positions)
+        if grad_vectors is None:
+            grad_vectors = positions.new_zeros((len(centers), 3))
+        if grad_r is None:
+            grad_r = positions.new_zeros((len(centers),))
+        grad_positions = torch.zeros_like(positions)
+        grad_cells = torch.zeros_like(cells)
+        _pair_geometry_backward_kernel[(N,)](
+            positions, cells, shifts, centers, neighbors, structures, segments,
+            grad_vectors.contiguous(), grad_r.contiguous(), grad_positions, grad_cells, N,
+            BLOCK=64,
+        )
+        return grad_positions, grad_cells, None, None, None, None, None

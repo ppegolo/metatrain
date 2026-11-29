@@ -11,7 +11,7 @@ from ..modules.tensor_product import (
     couple_features_all,
     uncouple_features_all,
 )
-from .edges import EdgeFeatures, spherical_harmonics_scale
+from .edges import EdgeFeatures, NeighborCounts, PairGeometry, spherical_harmonics_scale
 from .node import CGIteration, fold_cg_weights
 from .message import EdgeIndex, EquivariantMessage, GroupSpec, InvariantDensity, RadialTables
 from .radial import build_radial_table, build_radial_table_1d, z_ranges
@@ -46,7 +46,6 @@ class FastSPACE(torch.nn.Module):
         if compile:
             self.message_update = torch.compile(_message_update, dynamic=False)
             self.message_input = torch.compile(_message_input, dynamic=False)
-            self.pair_geometry = torch.compile(_pair_geometry, dynamic=True)
             self.edge_features = torch.compile(_edge_features, dynamic=True)
         dtype = next(base_model.parameters()).dtype
         k_max_l = base_model.k_max_l
@@ -263,13 +262,11 @@ class FastSPACE(torch.nn.Module):
         candidate pair; pairs with center ``len(species)`` are padding."""
         pc = self.base.precomputer
         n_atoms = len(species)
-        valid = centers < n_atoms
-        centers = centers.clamp(max=n_atoms - 1)
         vectors, r, pair_cutoffs = self.pair_geometry(
             positions, cells, shifts, centers, neighbors, structures, n_atoms,
-            pc.num_neighbors_adaptive, pc.r_cut, pc.cutoff_width, valid,
+            pc.num_neighbors_adaptive, pc.r_cut, pc.cutoff_width,
         )
-        keys = torch.where(valid & (r <= pair_cutoffs), centers, n_atoms)
+        keys = torch.where((centers < n_atoms) & (r <= pair_cutoffs), centers, n_atoms)
         order = torch.argsort(keys, stable=True)
         index = EdgeIndex(keys[order], neighbors[order], n_atoms)
         spliner = pc.spliner
@@ -413,69 +410,33 @@ def _pair_geometry(
     num_neighbors_adaptive: Optional[float],
     r_cut: float,
     width: float,
-    valid: Optional[torch.Tensor] = None,
 ):
     """Pair vectors, distances, and (adaptive) pair cutoffs, as in ``Precomputer``.
 
-    Pairs where ``valid`` is false are padding: their vector is a unit vector, and
-    they do not count in the adaptive cutoff."""
-    cell = cells[structure_pairs]
-    shifts = cell_shifts.to(cells.dtype)
-    vectors = (
-        positions[neighbors]
-        - positions[centers]
-        + shifts[:, 0:1] * cell[:, 0]
-        + shifts[:, 1:2] * cell[:, 1]
-        + shifts[:, 2:3] * cell[:, 2]
+    The pairs must be sorted by center; pairs with center ``n_atoms`` are padding,
+    with a unit vector, and do not count in the adaptive cutoff."""
+    torch._assert_async(torch.all(centers[1:] >= centers[:-1]))
+    segments = torch.searchsorted(
+        centers, torch.arange(n_atoms + 1, device=centers.device, dtype=centers.dtype)
+    ).to(torch.int32)
+    vectors, r = PairGeometry.apply(
+        positions, cells, cell_shifts, centers, neighbors, structure_pairs, segments
     )
-    if valid is not None:
-        unit = torch.zeros_like(vectors)
-        unit[:, 0] = 1.0
-        vectors = torch.where(valid.unsqueeze(1), vectors, unit)
-    r = torch.sqrt((vectors**2).sum(dim=-1))
     if num_neighbors_adaptive is None:
         return vectors, r, r_cut * torch.ones_like(r)
 
-    step = width / 4.0
     probe_cutoffs = torch.arange(
-        DEFAULT_MIN_PROBE_CUTOFF, r_cut, step, device=r.device, dtype=r.dtype
+        DEFAULT_MIN_PROBE_CUTOFF, r_cut, width / 4.0, device=r.device, dtype=r.dtype
     )
-    n_probes = len(probe_cutoffs)
-    # The cutoff function of probe c is 1 for c >= r + width and 0 for c <= r, so
-    # only the four probes after the first one above r are evaluated; the probes
-    # from the fifth on count 1, through a cumulative sum over probes.
-    first = torch.clamp(
-        torch.floor((r - DEFAULT_MIN_PROBE_CUTOFF) / step).long() + 1, min=0
-    )
-    band = first.unsqueeze(1) + torch.arange(4, device=r.device)
-    weights = _cutoff(
-        r.unsqueeze(1), probe_cutoffs[band.clamp(max=n_probes - 1)], width
-    )
-    in_range = band < n_probes
-    if valid is not None:
-        in_range = in_range & valid.unsqueeze(1)
-    weights = torch.where(in_range, weights, 0.0)
-    rows = centers.unsqueeze(1) * n_probes
-    effective = torch.zeros(n_atoms * n_probes, device=r.device, dtype=r.dtype)
-    effective.index_add_(
-        0, (rows + band.clamp(max=n_probes - 1)).reshape(-1), weights.reshape(-1)
-    )
-    full = first + 4
-    counted = full < n_probes
-    if valid is not None:
-        counted = counted & valid
-    ones = torch.zeros(n_atoms * n_probes, device=r.device, dtype=r.dtype)
-    ones.index_add_(
-        0, centers * n_probes + full.clamp(max=n_probes - 1), counted.to(r.dtype)
-    )
-    effective_num_neighbors = effective.view(n_atoms, n_probes) + torch.cumsum(
-        ones.view(n_atoms, n_probes), dim=1
-    )
+    effective_num_neighbors = NeighborCounts.apply(r, segments, probe_cutoffs, width)
     cutoff_weights = get_gaussian_cutoff_weights(
         effective_num_neighbors, num_neighbors_adaptive
     )
     atomic_cutoffs = probe_cutoffs @ cutoff_weights.T
-    pair_cutoffs = (atomic_cutoffs[centers] + atomic_cutoffs[neighbors]) / 2.0
+    centers = centers.clamp(max=n_atoms - 1)
+    pair_cutoffs = (
+        atomic_cutoffs.index_select(0, centers) + atomic_cutoffs.index_select(0, neighbors)
+    ) / 2.0
     return vectors, r, pair_cutoffs
 
 
