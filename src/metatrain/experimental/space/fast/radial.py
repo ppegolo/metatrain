@@ -130,13 +130,13 @@ def build_radial_table_1d(base_model, n_z: int):
 
 
 @torch.no_grad()
-def build_pair_radial_table(base_model, n_r: int):
+def build_pair_radial_table(base_model, n_r: int, atomic_types: List[int]):
     """For a fixed cutoff, where x and s depend only on the distance r and the
     atomic types of the pair, tabulate g and its derivative on a uniform grid in
-    t = r / r_cut over [0, 1], for each ordered pair of atomic types, in float64.
+    t = r / r_cut over [0, 1], for each ordered pair of ``atomic_types``, in float64.
 
     :return: table of shape [S * S, n_r, 2, C] holding (g, dg/dt), with the pair
-        (a, b) of type indices at a * S + b
+        (a, b) of indices in ``atomic_types`` at a * S + b
     """
     from .model import _cutoff
 
@@ -146,8 +146,8 @@ def build_pair_radial_table(base_model, n_r: int):
     g = _radial_function(base_model)
     r = torch.linspace(0.0, pc.r_cut, n_r, dtype=torch.float64, device=device)
     tables = []
-    for a in base_model.atomic_types:
-        for b in base_model.atomic_types:
+    for a in atomic_types:
+        for b in atomic_types:
             scale = 0.1 + torch.exp(pc.lengthscales[a]) + torch.exp(pc.lengthscales[b])
 
             def h(r, scale=scale):
