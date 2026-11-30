@@ -470,6 +470,7 @@ class TrainingModel(torch.nn.Module):
             return self._predictions(batch, batch["positions"], batch["cells"])
         if (
             self.cuda_graphs
+            and torch.is_grad_enabled()
             and batch["positions"].is_cuda
             and self.module.precomputer.num_neighbors_adaptive is None
         ):
