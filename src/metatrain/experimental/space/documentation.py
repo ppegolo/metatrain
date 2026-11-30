@@ -248,6 +248,15 @@ class TrainerHypers(TypedDict):
     cutoffs.
     """
 
+    fast_training: bool = False
+    """Whether to train with the Triton kernels of ``fast.train``, and CUDA graphs on
+    GPUs: the same energies, forces, stresses and gradients as the default to float32
+    precision, several times faster. The radial functions come from tables rebuilt at
+    every step; with ``radial_basis.cutoff_after_mlp`` all of them do, otherwise the
+    edges in the cutoff region still evaluate the radial MLPs. Requires ``l_max <= 2``;
+    CUDA graphs need a fixed cutoff (``num_neighbors_adaptive: null``).
+    """
+
     distributed: NotRequired[bool]
     """Whether to use distributed training. When not set, distributed training
     is enabled automatically when running under more than one SLURM task.

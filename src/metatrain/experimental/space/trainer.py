@@ -153,7 +153,7 @@ def get_scheduler(
 
 
 class Trainer(TrainerInterface[TrainerHypers, ModelHypers]):
-    __checkpoint_version__ = 5
+    __checkpoint_version__ = 6
 
     def __init__(self, hypers: TrainerHypers) -> None:
         super().__init__(hypers)
@@ -566,6 +566,15 @@ class Trainer(TrainerInterface[TrainerHypers, ModelHypers]):
         # by default, we initialize the model to use the gradient-free module; here we
         # set it to use the gradient module for training so that we can compile
         space.module = space.gradient_model
+
+        if self.hypers["fast_training"]:
+            if self.hypers["compile"]:
+                raise ValueError("`fast_training` and `compile` cannot be used together")
+            from .fast.train import TrainingModel
+
+            space.module = TrainingModel(
+                space.gradient_model.module, cuda_graphs=device.type == "cuda"
+            )
 
         if self.hypers["compile"]:
             compile_model(space, train_dataloader)

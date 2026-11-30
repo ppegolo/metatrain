@@ -152,3 +152,14 @@ def trainer_update_v4_v5(checkpoint: dict) -> None:
     """
     train_hypers = checkpoint["train_hypers"]
     train_hypers["extenders"] = {}
+
+
+def trainer_update_v5_v6(checkpoint: dict) -> None:
+    """
+    Update trainer checkpoint from version 5 to version 6.
+
+    Adds the ``fast_training`` hyperparameter, off.
+
+    :param checkpoint: The checkpoint to update.
+    """
+    checkpoint["train_hypers"]["fast_training"] = False
