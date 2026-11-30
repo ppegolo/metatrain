@@ -1060,8 +1060,10 @@ class TableForm(torch.autograd.Function):
 
 def _split_tf32(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     """x = hi + lo with hi exactly representable in TF32 (10 mantissa bits)."""
-    hi = (x.view(torch.int32) & -8192).view(torch.float32)
-    return hi, x - hi
+    x = x.contiguous()
+    hi, lo = torch.empty_like(x), torch.empty_like(x)
+    _split_tf32_kernel[(triton.cdiv(x.numel(), 1024),)](x, hi, lo, x.numel(), BLOCK=1024)
+    return hi, lo
 
 
 class Matmul3xTF32(torch.autograd.Function):
@@ -1077,7 +1079,9 @@ class Matmul3xTF32(torch.autograd.Function):
         previous = torch.backends.cuda.matmul.allow_tf32
         torch.backends.cuda.matmul.allow_tf32 = True
         try:
-            return a_hi @ b_hi + (a_hi @ b_lo + a_lo @ b_hi)
+            out = a_lo @ b_hi
+            out.addmm_(a_hi, b_lo)
+            return out.addmm_(a_hi, b_hi)
         finally:
             torch.backends.cuda.matmul.allow_tf32 = previous
 
@@ -1093,12 +1097,90 @@ class Matmul3xTF32(torch.autograd.Function):
 
 
 def _radial_mlp(sequential, h: torch.Tensor) -> torch.Tensor:
-    """A radial MLP, with ``Matmul3xTF32`` for the float32 layers with more than a
-    few inputs."""
+    """A radial MLP, with ``SiLU`` and with ``Matmul3xTF32`` for the float32 layers
+    with more than a few inputs."""
     for layer in sequential:
-        if isinstance(layer, torch.nn.SiLU) or h.dtype != torch.float32 or h.shape[1] < 16:
+        if isinstance(layer, torch.nn.SiLU):
+            h = SiLU.apply(h)
+        elif h.dtype != torch.float32 or h.shape[1] < 16:
             h = layer(h)
         else:
             w = layer.linear_layer.weight
             h = Matmul3xTF32.apply(h, w.T) * layer.n_feat_in ** (-0.5)
     return h
+
+
+@triton.jit
+def _split_tf32_kernel(x_ptr, hi_ptr, lo_ptr, n, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = i < n
+    x = tl.load(x_ptr + i, mask=mask)
+    hi = (x.to(tl.int32, bitcast=True) & -8192).to(tl.float32, bitcast=True)
+    tl.store(hi_ptr + i, hi, mask=mask)
+    tl.store(lo_ptr + i, x - hi, mask=mask)
+
+
+@triton.jit
+def _silu_kernel(
+    x_ptr, g_ptr, h_ptr, out_ptr, out2_ptr, n, ORDER: tl.constexpr, BLOCK: tl.constexpr
+):
+    """ORDER 0: silu(x); 1: g silu'(x); 2: g h silu''(x) into out and h silu'(x)
+    into out2 (the two derivatives of g silu'(x), along x and g)."""
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = i < n
+    x = tl.load(x_ptr + i, mask=mask).to(tl.float32 if x_ptr.dtype.element_ty == tl.float32 else tl.float64)
+    s = 1.0 / (1.0 + tl.exp(-x))
+    if ORDER == 0:
+        tl.store(out_ptr + i, x * s, mask=mask)
+    else:
+        d1 = s * (1.0 + x * (1.0 - s))
+        g = tl.load(g_ptr + i, mask=mask)
+        if ORDER == 1:
+            tl.store(out_ptr + i, g * d1, mask=mask)
+        else:
+            h = tl.load(h_ptr + i, mask=mask)
+            d2 = s * (1.0 - s) * (2.0 + x * (1.0 - 2.0 * s))
+            tl.store(out_ptr + i, g * h * d2, mask=mask)
+            tl.store(out2_ptr + i, h * d1, mask=mask)
+
+
+def _silu_launch(order: int, x, g=None, h=None):
+    x = x.contiguous()
+    out = torch.empty_like(x)
+    out2 = torch.empty_like(x) if order == 2 else out
+    n = x.numel()
+    _silu_kernel[(triton.cdiv(n, 1024),)](
+        x, g.contiguous() if g is not None else x, h.contiguous() if h is not None else x,
+        out, out2, n, ORDER=order, BLOCK=1024,
+    )
+    return (out, out2) if order == 2 else out
+
+
+class SiLU(torch.autograd.Function):
+    """x sigmoid(x) in one kernel, differentiable twice."""
+
+    @staticmethod
+    def forward(ctx, x):
+        ctx.save_for_backward(x)
+        return _silu_launch(0, x)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (x,) = ctx.saved_tensors
+        return SiLUGrad.apply(x, grad)
+
+
+class SiLUGrad(torch.autograd.Function):
+    """g silu'(x)."""
+
+    @staticmethod
+    def forward(ctx, x, g):
+        ctx.save_for_backward(x, g)
+        return _silu_launch(1, x, g)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad):
+        x, g = ctx.saved_tensors
+        grad_x, grad_g = _silu_launch(2, x, g, grad)
+        return grad_x, grad_g
