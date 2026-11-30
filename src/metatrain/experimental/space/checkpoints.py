@@ -87,6 +87,18 @@ def model_update_v4_v5(checkpoint: dict) -> None:
         state_dict["_extra_state"] = {}
 
 
+def model_update_v5_v6(checkpoint: dict) -> None:
+    """
+    Update model checkpoint from version 5 to version 6.
+
+    Adds the ``cutoff_after_mlp`` radial basis hyperparameter, with the cutoff on the
+    inputs of the radial MLPs, as before.
+
+    :param checkpoint: The checkpoint to update.
+    """
+    checkpoint["model_data"]["model_hypers"]["radial_basis"]["cutoff_after_mlp"] = False
+
+
 #############################
 # TRAINER ###################
 #############################

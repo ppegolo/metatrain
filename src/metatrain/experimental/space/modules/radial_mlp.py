@@ -1,4 +1,4 @@
-from typing import List
+from typing import List, Optional
 
 import torch
 
@@ -43,11 +43,17 @@ class MLPRadialBasis(torch.nn.Module):
             }
         )
 
-    def forward(self, radial_basis: List[torch.Tensor]) -> List[torch.Tensor]:
-        """Apply the per-l MLP to each element of the radial basis list."""
+    def forward(
+        self, radial_basis: List[torch.Tensor], cutoff: Optional[torch.Tensor] = None
+    ) -> List[torch.Tensor]:
+        """Apply the per-l MLP to each element of the radial basis list, and multiply
+        the result by ``cutoff`` [N_pairs] if given."""
         radial_basis_after_mlp = []
         for l_string, radial_mlp_l in self.radial_mlps.items():
             l = int(l_string)  # noqa: E741
-            radial_basis_after_mlp.append(radial_mlp_l(radial_basis[l]))
+            out = radial_mlp_l(radial_basis[l])
+            if cutoff is not None:
+                out = out * cutoff.unsqueeze(1)
+            radial_basis_after_mlp.append(out)
         radial_basis = radial_basis_after_mlp
         return radial_basis

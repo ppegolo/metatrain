@@ -1,4 +1,4 @@
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import torch
 
@@ -66,6 +66,7 @@ class InvariantMessagePasser(torch.nn.Module):
         neighbors,
         n_atoms: int,
         initial_center_embedding,
+        cutoff: Optional[torch.Tensor] = None,
     ) -> List[torch.Tensor]:
         """Compute the spherical expansion (density) for each atom.
 
@@ -75,9 +76,11 @@ class InvariantMessagePasser(torch.nn.Module):
         :param neighbors: neighbor atom indices [N_pairs]
         :param n_atoms: total number of atoms
         :param initial_center_embedding: element embeddings [N_atoms, 1, k_max_0]
+        :param cutoff: cutoff function [N_pairs] multiplying the radial MLP outputs,
+            if it is not already in ``radial_basis``
         :return: density features per l, each [N_atoms, 2l+1, k_max_l]
         """
-        radial_basis = self.radial_basis_mlp(radial_basis)
+        radial_basis = self.radial_basis_mlp(radial_basis, cutoff)
 
         center_embedding = self.rmsnorm(initial_center_embedding)
         density = []
@@ -148,6 +151,7 @@ class EquivariantMessagePasser(torch.nn.Module):
         neighbors,
         features: List[torch.Tensor],
         U_dict: Dict[int, torch.Tensor],
+        cutoff: Optional[torch.Tensor] = None,
     ) -> List[torch.Tensor]:
         """Perform one equivariant message-passing step.
 
@@ -157,6 +161,8 @@ class EquivariantMessagePasser(torch.nn.Module):
         :param neighbors: neighbor atom indices [N_pairs]
         :param features: equivariant features per l in the uncoupled basis
         :param U_dict: CG transformation matrices (coupled <-> uncoupled)
+        :param cutoff: cutoff function [N_pairs] multiplying the radial MLP outputs,
+            if it is not already in ``radial_basis``
         :return: updated equivariant features per l in the uncoupled basis
         """
         n_atoms = features[0].shape[0]
@@ -167,7 +173,7 @@ class EquivariantMessagePasser(torch.nn.Module):
         features = self.linear_in(features, U_dict)
 
         # 2. Compute radial basis, vector expansion, and transform to uncoupled basis
-        radial_basis = self.radial_basis_mlp(radial_basis)
+        radial_basis = self.radial_basis_mlp(radial_basis, cutoff)
         vector_expansion = [
             spherical_harmonics[l].unsqueeze(2) * radial_basis[l].unsqueeze(1)
             for l in range(self.l_max + 1)  # noqa: E741

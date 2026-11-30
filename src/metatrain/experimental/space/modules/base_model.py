@@ -1,4 +1,4 @@
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import numpy as np
 import torch
@@ -70,6 +70,7 @@ class BaseModel(torch.nn.Module):
             all_species=self.atomic_types,
             use_sphericart=hypers["use_sphericart"],
             num_neighbors_adaptive=hypers["num_neighbors_adaptive"],
+            cutoff_after_mlp=hypers["radial_basis"]["cutoff_after_mlp"],
         )
 
         # representation sizes
@@ -208,6 +209,7 @@ class BaseModel(torch.nn.Module):
             neighbor_species,
             spherical_harmonics,
             radial_basis,
+            cutoff_multiplier,
         ) = self.precomputer(
             positions=batch["positions"],
             cells=batch["cells"],
@@ -217,6 +219,9 @@ class BaseModel(torch.nn.Module):
             structure_pairs=batch["structure_pairs"],
             center_species=batch["species"][batch["center_indices"]],
             neighbor_species=batch["species"][batch["neighbor_indices"]],
+        )
+        cutoff: Optional[torch.Tensor] = (
+            cutoff_multiplier if self.precomputer.cutoff_after_mlp else None
         )
         batch["center_indices"] = center_indices
         batch["neighbor_indices"] = neighbor_indices
@@ -240,6 +245,7 @@ class BaseModel(torch.nn.Module):
             batch["neighbor_indices"],
             n_atoms,
             element_embedding,
+            cutoff,
         )
 
         # convert it to the compact/uncoupled basis used for the CG iterations
@@ -267,6 +273,7 @@ class BaseModel(torch.nn.Module):
                 batch["neighbor_indices"],
                 features,
                 self.U_dict,
+                cutoff,
             )
             features = generalized_cg_iterator(features, self.U_dict)
 
