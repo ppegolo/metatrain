@@ -180,7 +180,11 @@ class FastSPACE(torch.nn.Module):
         bm = self.base
         dtype = next(bm.parameters()).dtype
         k_max_l, l_max = bm.k_max_l, bm.l_max
-        one_d = [n == 1 for n in bm.precomputer.n_max_l]
+        # with the cutoff on the MLP outputs, the radial functions are linear in s and
+        # the (x, s) table is exact in s for all l
+        one_d = [
+            n == 1 and not bm.precomputer.cutoff_after_mlp for n in bm.precomputer.n_max_l
+        ]
         self.pair = False
         self.type_index = bm.species_to_species_index.to(bm.precomputer.lengthscales.device)
         self._set_radial_offsets([
