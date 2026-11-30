@@ -14,7 +14,10 @@ without per-edge intermediates, and differentiates to any order.
 
 import copy
 import gc
+import logging
 import math
+import os
+import weakref
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import torch
@@ -460,6 +463,10 @@ class TrainingModel(torch.nn.Module):
         self.z_ranges = z_ranges(module)
         self.grids: Dict[torch.device, List[Tuple[torch.Tensor, torch.Tensor]]] = {}
         self.cuda_graphs = cuda_graphs
+        if cuda_graphs:
+            # CUDA tensors in garbage reference cycles must be freed before data loader
+            # workers are forked, not in them
+            os.register_at_fork(before=gc.collect)
         self.graph: Optional[Tuple[tuple, Any, List[Tuple[str, int]]]] = None
         self.n_captures = 0
 
@@ -558,7 +565,7 @@ class TrainingModel(torch.nn.Module):
                 max(c, _bucket(n)) if self.graph[0][5] == tuple(names) else _bucket(n)
                 for n, c in zip(sizes, self.graph[0])
             )
-            # the graph is in a reference cycle with its closure
+            # make_graphed_callables keeps the graph in reference cycles
             self.graph = None
             gc.collect()
             torch.cuda.empty_cache()
@@ -590,7 +597,14 @@ class TrainingModel(torch.nn.Module):
             pad(shell, key[3] - len(shell), n_edges),
         )
         if self.graph is None:
+            logging.info(
+                "capturing a CUDA graph for %d atoms, %d edges (%d at s = 1, %d below), "
+                "%d structures", *key[:5]
+            )
             output_keys: List[Tuple[str, int]] = []
+            # without a reference cycle through the graph, which garbage collection in
+            # forked processes (data loader workers) would free there
+            this = weakref.proxy(self)
 
             def flat_outputs(positions, cells, shifts, centers, neighbors, structure_pairs,
                              species, structure_centers, bulk, shell):
@@ -601,8 +615,8 @@ class TrainingModel(torch.nn.Module):
                     "structure_centers": structure_centers,
                     "n_atoms": structure_centers.new_zeros(len(cells)),
                 }
-                predictions = self._with_gradients(padded, names, (bulk, shell))
-                output_keys[:] = [(n, l) for n in self.module.last_layers for l in predictions[n]]
+                predictions = this._with_gradients(padded, names, (bulk, shell))
+                output_keys[:] = [(n, l) for n in this.module.last_layers for l in predictions[n]]
                 output_keys.extend((f"{n}__{g}", -1) for n in names for g in ("pos", "str"))
                 return tuple(predictions[n][l] for n, l in output_keys)
 
