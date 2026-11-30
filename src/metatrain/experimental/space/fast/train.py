@@ -493,13 +493,13 @@ class TrainingModel(torch.nn.Module):
     ) -> Dict[str, Dict[int, torch.Tensor]]:
         """``_with_gradients`` replayed from a CUDA graph, for a fixed cutoff. The
         graph holds the activations of one step, so there is one, captured for the
-        largest sizes met so far: the atoms, the edges at s = 1, the other edges and
-        the structures are padded to these sizes, with isolated dummy atoms and edges
+        largest sizes met so far: the atoms, the edges, the edges at s = 1 and below
+        and the structures are padded to these sizes, with isolated dummy atoms and edges
         between two of them; the edges at s = 1 are found before the replay."""
         positions, cells, species = batch["positions"], batch["cells"], batch["species"]
         centers, neighbors = batch["center_indices"], batch["neighbor_indices"]
+        pc = self.module.precomputer
         with torch.no_grad():
-            pc = self.module.precomputer
             vectors = (
                 positions[neighbors]
                 - positions[centers]
@@ -515,16 +515,22 @@ class TrainingModel(torch.nn.Module):
                 + torch.exp(pc.lengthscales[species[neighbors]])
             )
             s = _cutoff(r, pc.r_cut * torch.ones_like(r), pc.cutoff_width)
-            bulk = torch.nonzero((s == 1.0) & (x < X_MAX)).squeeze(1)
-            shell = torch.nonzero((s != 1.0) | (x >= X_MAX)).squeeze(1)
+            if pc.cutoff_after_mlp:
+                # all radial functions come from tables
+                bulk = shell = torch.zeros(0, dtype=torch.int64, device=r.device)
+            else:
+                bulk = torch.nonzero((s == 1.0) & (x < X_MAX)).squeeze(1)
+                shell = torch.nonzero((s != 1.0) | (x >= X_MAX)).squeeze(1)
         n_atoms, n_edges, n_structures = len(positions), len(centers), len(cells)
-        sizes = (n_atoms + 2, len(bulk) + 1, len(shell) + 1, n_structures + 1)
+        sizes = (
+            n_atoms + 2, n_edges + 1, len(bulk) + 1, len(shell) + 1, n_structures + 1
+        )
         if self.graph is not None and (
-            self.graph[0][4] != tuple(names)
+            self.graph[0][5] != tuple(names)
             or any(n > c for n, c in zip(sizes, self.graph[0]))
         ):
             capacity = tuple(
-                max(c, _bucket(n)) if self.graph[0][4] == tuple(names) else _bucket(n)
+                max(c, _bucket(n)) if self.graph[0][5] == tuple(names) else _bucket(n)
                 for n, c in zip(sizes, self.graph[0])
             )
             # the graph is in a reference cycle with its closure
@@ -537,8 +543,8 @@ class TrainingModel(torch.nn.Module):
         else:
             key = self.graph[0]
         n_pad_atoms = key[0] - n_atoms
-        n_pad_edges = key[1] + key[2] - n_edges
-        n_pad_structures = key[3] - n_structures
+        n_pad_edges = key[1] - n_edges
+        n_pad_structures = key[4] - n_structures
 
         def pad(t, n, fill):
             return torch.cat([t, t.new_full((n,) + t.shape[1:], fill)])
@@ -555,8 +561,8 @@ class TrainingModel(torch.nn.Module):
             pad(batch["structure_pairs"], n_pad_edges, n_structures),
             torch.cat([species, species[:1].expand(n_pad_atoms)]),
             pad(batch["structure_centers"], n_pad_atoms, n_structures),
-            pad(bulk, key[1] - len(bulk), n_edges),
-            pad(shell, key[2] - len(shell), n_edges),
+            pad(bulk, key[2] - len(bulk), n_edges),
+            pad(shell, key[3] - len(shell), n_edges),
         )
         if self.graph is None:
             output_keys: List[Tuple[str, int]] = []
@@ -627,7 +633,8 @@ class TrainingModel(torch.nn.Module):
         phi = pc.spliner.compute(torch.where(inside, x, 5.0))
         phi = torch.where(inside.unsqueeze(1), phi, 0.0)
         s = _cutoff(r, pair_cutoffs, pc.cutoff_width)
-        phi = phi * s.unsqueeze(1)
+        if not pc.cutoff_after_mlp:
+            phi = phi * s.unsqueeze(1)
         sh = spherical_harmonics(vectors, pc.spherical_harmonics.F, self.module.l_max)
         return graph, sh, list(torch.split(phi, pc.n_max_l, dim=1)), x, s
 
@@ -647,7 +654,7 @@ class TrainingModel(torch.nn.Module):
             grids = []
             columns = 0
             for n, (lo, hi) in zip(pc.n_max_l, self.z_ranges):
-                if n == 1:
+                if n == 1 and not pc.cutoff_after_mlp:
                     z = (lo + (hi - lo) * t).unsqueeze(1)
                     grids.append((z, torch.full_like(z, (hi - lo) / (self.n_z - 1))))
                 else:
@@ -675,6 +682,20 @@ class TrainingModel(torch.nn.Module):
         dtype = x.dtype
         E = len(x)
         radial: List[List[torch.Tensor]] = [[] for _ in mlps]
+        if bm.precomputer.cutoff_after_mlp:
+            # s MLP_l(phi_l(x)), zero for x >= X_MAX, from tables in x
+            q = x * ((self.n_x - 1) / X_MAX)
+            factor = torch.where(x < X_MAX, s, 0.0).unsqueeze(1)
+            for l, (u, du) in enumerate(self._grids(x.device)):  # noqa: E741
+                table = checkpoint(
+                    _radial_table, [mlp.radial_mlps[str(l)] for mlp in mlps], u, du,
+                    use_reentrant=False,
+                ).to(dtype)
+                width = table.shape[-1] // len(mlps)
+                for k in range(len(mlps)):
+                    columns = table[:, :, k * width : (k + 1) * width]
+                    radial[k].append(_evaluate_table(columns, q) * factor)
+            return radial
         if partition is None:
             bulk = torch.nonzero((s == 1.0) & (x < X_MAX)).squeeze(1)
             shell = torch.nonzero((s != 1.0) | (x >= X_MAX)).squeeze(1)

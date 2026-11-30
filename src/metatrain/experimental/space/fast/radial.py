@@ -26,15 +26,19 @@ def _mlp(sequential, h):
 
 
 def _radial_function(base_model):
-    """g(x, s) = concatenation over layers and l of MLP_l(phi_l(x) * s)."""
+    """g(x, s) = concatenation over layers and l of MLP_l(phi_l(x) * s), or of
+    MLP_l(phi_l(x)) * s with the cutoff on the MLP outputs."""
     spliner = base_model.precomputer.spliner
     n_max_l = base_model.precomputer.n_max_l
+    after = base_model.precomputer.cutoff_after_mlp
     mlps = radial_mlps(base_model)
 
     def g(x, s):
-        phi = spliner.compute(x) * s.unsqueeze(1)
+        phi = spliner.compute(x)
+        if not after:
+            phi = phi * s.unsqueeze(1)
         phi_l = torch.split(phi, n_max_l, dim=1)
-        return torch.cat(
+        out = torch.cat(
             [
                 _mlp(mlp.radial_mlps[str(l)], phi_l[l])
                 for mlp in mlps
@@ -42,6 +46,7 @@ def _radial_function(base_model):
             ],
             dim=1,
         )
+        return out * s.unsqueeze(1) if after else out
 
     return g
 
