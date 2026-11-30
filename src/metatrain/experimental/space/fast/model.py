@@ -19,6 +19,7 @@ from .radial import (
     cubic_coefficients,
     build_radial_table,
     build_radial_table_1d,
+    spline_intervals,
     z_ranges,
 )
 
@@ -35,7 +36,7 @@ class FastSPACE(torch.nn.Module):
     def __init__(
         self,
         base_model,
-        n_u: int = 512,
+        n_u: Optional[int] = None,
         n_s: int = 32,
         compile: bool = False,
         cuda_graphs: bool = False,
@@ -74,17 +75,22 @@ class FastSPACE(torch.nn.Module):
         self.z_inv_span = [1.0 / (hi - lo) if hi > lo else 0.0 for lo, hi in ranges]
         self.phi_columns = [sum(n_max_l[:l]) for l in range(l_max + 1)]  # noqa: E741
 
-        # with a fixed cutoff, x and s are functions of r for each pair of atomic types
-        self.pair = base_model.precomputer.num_neighbors_adaptive is None
+        # with a fixed cutoff, x and s are functions of r for each pair of atomic types:
+        # with the types given, the radial functions are tabulated in r per pair of
+        # these types, whose memory grows as their number squared
+        self.pair = (
+            base_model.precomputer.num_neighbors_adaptive is None
+            and atomic_types is not None
+        )
         self.type_index = base_model.species_to_species_index
-        self.pair_types = list(base_model.atomic_types)
-        if self.pair and atomic_types is not None:
-            # tables only for the pairs of these types; other types map to -1
+        self.pair_types: List[int] = []
+        if self.pair:
+            assert atomic_types is not None
+            # other types map to -1
             self.pair_types = list(atomic_types)
             self.type_index = torch.full_like(self.type_index, -1)
             for i, z in enumerate(self.pair_types):
                 self.type_index[z] = i
-        if self.pair:
             # the quadratic and cubic coefficients, which carry little of the value and
             # of the derivative, are stored in half precision with float32 models
             c01, c23 = cubic_coefficients(
@@ -100,6 +106,8 @@ class FastSPACE(torch.nn.Module):
             ]
         else:
             # channel-major storage: the kernels read each node as one vector per channel
+            if n_u is None:
+                n_u = 2 * spline_intervals(base_model) + 1
             table_2d = build_radial_table(base_model, n_u, n_s).to(dtype)
             layers_2d = torch.split(table_2d, sum(k_max_l), dim=-1)
             columns_2d = torch.cat([
@@ -108,12 +116,14 @@ class FastSPACE(torch.nn.Module):
                 if not one_d[l]
             ] + [torch.zeros(0, dtype=torch.long)])
             if any(one_d):
-                table_1d = build_radial_table_1d(base_model, n_z).to(dtype)
+                table_1d = torch.cat(
+                    cubic_coefficients(build_radial_table_1d(base_model, n_z)), dim=-2
+                ).to(dtype)
                 layers_1d = torch.split(
                     table_1d, sum(k for k, o in zip(k_max_l, one_d) if o), dim=-1
                 )
             else:
-                layers_1d = [table_2d.new_zeros(2, 2, 1)] * len(layers_2d)
+                layers_1d = [table_2d.new_zeros(1, 4, 1)] * len(layers_2d)
             one_d_mask = sum(1 << l for l, o in enumerate(one_d) if o)  # noqa: E741
             self.radial_tables = [
                 RadialTables(
@@ -585,7 +595,7 @@ def _message_input(mp, features: List[torch.Tensor]) -> List[torch.Tensor]:
 
 def make_fast(
     model,
-    n_u: int = 512,
+    n_u: Optional[int] = None,
     n_s: int = 32,
     compile: bool = False,
     cuda_graphs: bool = False,
@@ -596,8 +606,10 @@ def make_fast(
     """Switch a trained SPACE model to the fast inference path, in place.
 
     The parameters are frozen: only gradients with respect to positions (and cell)
-    are needed for forces and stresses. With a fixed cutoff, ``atomic_types`` limits
-    the radial tables, built per pair of types, to the systems with these types.
+    are needed for forces and stresses. With a fixed cutoff and ``atomic_types``, the
+    radial functions are tabulated per pair of these types (n_r intervals, about 20 MB
+    per pair for 128 channels and 2 layers), for systems with these types only: faster
+    edges for systems with few types. Otherwise one table serves all types.
     """
     model.requires_grad_(False)
     model.module = FastSPACE(
