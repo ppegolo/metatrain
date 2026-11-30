@@ -499,7 +499,22 @@ class TrainingModel(torch.nn.Module):
         positions, cells, species = batch["positions"], batch["cells"], batch["species"]
         centers, neighbors = batch["center_indices"], batch["neighbor_indices"]
         with torch.no_grad():
-            _, _, _, x, s = self._edges(batch, positions, cells)
+            pc = self.module.precomputer
+            vectors = (
+                positions[neighbors]
+                - positions[centers]
+                + torch.einsum(
+                    "ab,abc->ac", batch["cell_shifts"].to(cells.dtype),
+                    cells[batch["structure_pairs"]],
+                )
+            )
+            r = torch.sqrt((vectors**2).sum(dim=-1))
+            x = r / (
+                0.1
+                + torch.exp(pc.lengthscales[species[centers]])
+                + torch.exp(pc.lengthscales[species[neighbors]])
+            )
+            s = _cutoff(r, pc.r_cut * torch.ones_like(r), pc.cutoff_width)
             bulk = torch.nonzero((s == 1.0) & (x < X_MAX)).squeeze(1)
             shell = torch.nonzero((s != 1.0) | (x >= X_MAX)).squeeze(1)
         n_atoms, n_edges, n_structures = len(positions), len(centers), len(cells)
@@ -675,19 +690,20 @@ class TrainingModel(torch.nn.Module):
             if n == 1:
                 lo, hi = self.z_ranges[l]
                 q = (radial_basis[l][:, 0] - lo) * ((self.n_z - 1) / (hi - lo))
-                out = _evaluate_table(table, q)
             else:
                 q = Gather.apply(x, bulk_rows) * ((self.n_x - 1) / X_MAX)
-                from_table = _evaluate_table(table, q)
+            width = table.shape[-1] // len(mlps)
             for k, mlp in enumerate(mlps):
-                width = table.shape[-1] // len(mlps)
+                from_table = _evaluate_table(table[:, :, k * width : (k + 1) * width], q)
                 if n == 1:
-                    radial[k].append(out[:, k * width : (k + 1) * width])
+                    radial[k].append(from_table)
                     continue
-                exact = _radial_mlp(mlp.radial_mlps[str(l)], Gather.apply(radial_basis[l], shell_rows))
+                exact = _radial_mlp(
+                    mlp.radial_mlps[str(l)], Gather.apply(radial_basis[l], shell_rows)
+                )
                 radial[k].append(
                     torch.zeros((E, width), dtype=dtype, device=x.device)
-                    .index_copy(0, bulk, from_table[:, k * width : (k + 1) * width])
+                    .index_copy(0, bulk, from_table)
                     .index_copy(0, shell, exact)
                 )
         return radial
@@ -778,8 +794,8 @@ class _Graphable(torch.nn.Module):
 
 
 def _bucket(n: int) -> int:
-    """n rounded up to a size bucket, 2^(1/4) apart and multiples of 64."""
-    return 64 * math.ceil(2 ** (math.ceil(4 * math.log2(n)) / 4) / 64)
+    """n rounded up to a size bucket, 2^(1/16) apart and multiples of 64."""
+    return 64 * math.ceil(2 ** (math.ceil(16 * math.log2(n)) / 16) / 64)
 
 
 def _mlp_tangent(sequential, h: torch.Tensor, dh: torch.Tensor):
@@ -787,8 +803,7 @@ def _mlp_tangent(sequential, h: torch.Tensor, dh: torch.Tensor):
     dtype of ``h``."""
     for layer in sequential:
         if isinstance(layer, torch.nn.SiLU):
-            sig = torch.sigmoid(h)
-            h, dh = h * sig, dh * (sig * (1.0 + h * (1.0 - sig)))
+            h, dh = SiLUTangent.apply(h, dh)
         else:
             w = layer.linear_layer.weight.to(h.dtype) * layer.n_feat_in ** (-0.5)
             h, dh = h @ w.T, dh @ w.T
@@ -1184,3 +1199,53 @@ class SiLUGrad(torch.autograd.Function):
         x, g = ctx.saved_tensors
         grad_x, grad_g = _silu_launch(2, x, g, grad)
         return grad_x, grad_g
+
+
+@triton.jit
+def _silu_tangent_kernel(
+    h_ptr, dh_ptr, gy_ptr, gdy_ptr, out_ptr, out2_ptr, n,
+    BACKWARD: tl.constexpr, BLOCK: tl.constexpr,
+):
+    """Forward: (silu(h), dh silu'(h)). Backward, with the gradients gy and gdy of
+    these: (gy silu'(h) + gdy dh silu''(h), gdy silu'(h))."""
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = i < n
+    h = tl.load(h_ptr + i, mask=mask)
+    dh = tl.load(dh_ptr + i, mask=mask)
+    s = 1.0 / (1.0 + tl.exp(-h))
+    d1 = s * (1.0 + h * (1.0 - s))
+    if BACKWARD:
+        gy = tl.load(gy_ptr + i, mask=mask)
+        gdy = tl.load(gdy_ptr + i, mask=mask)
+        d2 = s * (1.0 - s) * (2.0 + h * (1.0 - 2.0 * s))
+        tl.store(out_ptr + i, gy * d1 + gdy * dh * d2, mask=mask)
+        tl.store(out2_ptr + i, gdy * d1, mask=mask)
+    else:
+        tl.store(out_ptr + i, h * s, mask=mask)
+        tl.store(out2_ptr + i, dh * d1, mask=mask)
+
+
+class SiLUTangent(torch.autograd.Function):
+    """silu(h) and its derivative along the tangent dh, dh silu'(h), in one kernel."""
+
+    @staticmethod
+    def forward(ctx, h, dh):
+        h, dh = h.contiguous(), dh.contiguous()
+        ctx.save_for_backward(h, dh)
+        y, dy = torch.empty_like(h), torch.empty_like(h)
+        _silu_tangent_kernel[(triton.cdiv(h.numel(), 1024),)](
+            h, dh, h, h, y, dy, h.numel(), BACKWARD=False, BLOCK=1024
+        )
+        return y, dy
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, gy, gdy):
+        h, dh = ctx.saved_tensors
+        gy = torch.zeros_like(h) if gy is None else gy.contiguous()
+        gdy = torch.zeros_like(h) if gdy is None else gdy.contiguous()
+        grad_h, grad_dh = torch.empty_like(h), torch.empty_like(h)
+        _silu_tangent_kernel[(triton.cdiv(h.numel(), 1024),)](
+            h, dh, gy, gdy, grad_h, grad_dh, h.numel(), BACKWARD=True, BLOCK=1024
+        )
+        return grad_h, grad_dh
