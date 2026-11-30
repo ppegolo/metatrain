@@ -21,7 +21,6 @@ import torch
 import triton
 import triton.language as tl
 from torch.func import jvp
-from torch.utils.checkpoint import checkpoint
 
 from ..modules.adaptive_cutoff import get_adaptive_cutoffs
 from ..modules.tensor_product import couple_features_all, uncouple_features_all
@@ -221,7 +220,7 @@ def _edge_kernel(
     y_ptr, r_ptr, h_ptr, g_ptr, y_out_ptr, r_out_ptr, centers_ptr, neighbors_ptr,
     E, C,
     P: tl.constexpr, A: tl.constexpr, J: tl.constexpr, B: tl.constexpr,
-    PP: tl.constexpr, AP: tl.constexpr, JP: tl.constexpr,
+    AP: tl.constexpr, JP: tl.constexpr,
     NEED_Y: tl.constexpr, NEED_R: tl.constexpr,
     BLOCK_E: tl.constexpr, BLOCK_C: tl.constexpr,
 ):
@@ -233,11 +232,13 @@ def _edge_kernel(
     e = e.to(tl.int64)
     i = tl.load(centers_ptr + e, mask=e_mask, other=0).to(tl.int64)
     n = tl.load(neighbors_ptr + e, mask=e_mask, other=0).to(tl.int64)
-    p_idx = tl.arange(0, PP)
     a = tl.arange(0, AP)
     j = tl.arange(0, JP)
     aj_mask = (a < A)[:, None] & (j < J)[None, :]
-    y_bar = tl.zeros((BLOCK_E, PP, AP, JP), dtype=y_ptr.dtype.element_ty)
+    # dS/dY for p = 0, 1, 2 (P <= 3)
+    y_bar0 = tl.zeros((BLOCK_E, AP, JP), dtype=y_ptr.dtype.element_ty)
+    y_bar1 = tl.zeros((BLOCK_E, AP, JP), dtype=y_ptr.dtype.element_ty)
+    y_bar2 = tl.zeros((BLOCK_E, AP, JP), dtype=y_ptr.dtype.element_ty)
     for c0 in range(0, C, BLOCK_C):
         c = c0 + tl.arange(0, BLOCK_C)
         c_mask = c < C
@@ -272,23 +273,43 @@ def _edge_kernel(
                     mask=e_mask[:, None] & c_mask[None, :], other=0.0,
                 )
                 contribution = tl.sum(t * r[:, None, None, :], axis=3)
-                y_bar += tl.where(
-                    (p_idx == p)[None, :, None, None], contribution[:, None, :, :], 0.0
-                )
+                if p == 0:
+                    y_bar0 += contribution
+                elif p == 1:
+                    y_bar1 += contribution
+                else:
+                    y_bar2 += contribution
     if NEED_Y:
-        y_off = (
-            (e * P)[:, None, None, None]
-            + p_idx[None, :, None, None]
-        ) * A * J + (a[:, None] * J + j[None, :])[None, None, :, :]
-        tl.store(
-            y_out_ptr + y_off, y_bar,
-            mask=e_mask[:, None, None, None] & (p_idx < P)[None, :, None, None]
-            & aj_mask[None, None, :, :],
-        )
+        aj = (a[:, None] * J + j[None, :])[None, :, :]
+        mask = e_mask[:, None, None] & aj_mask[None, :, :]
+        tl.store(y_out_ptr + (e * P * A * J)[:, None, None] + aj, y_bar0, mask=mask)
+        if P > 1:
+            tl.store(y_out_ptr + ((e * P + 1) * A * J)[:, None, None] + aj, y_bar1, mask=mask)
+        if P > 2:
+            tl.store(y_out_ptr + ((e * P + 2) * A * J)[:, None, None] + aj, y_bar2, mask=mask)
 
 
 def _pow2(n: int) -> int:
     return triton.next_power_of_2(max(n, 1))
+
+
+# (BLOCK_E, BLOCK_C, num_warps) of the kernels, by kind ("segment" or "edge") and
+# shape (P, A, J, B, transpose or need_y), overriding ``_launch``
+LAUNCH: Dict[tuple, Tuple[int, int, int]] = {}
+
+
+def _launch(kind: str, P: int, A: int, J: int, B: int, flag: bool, C: int):
+    """Launch parameters, from a sweep on GH200 with the shapes of a 128-channel
+    model (experiments/four_linear_sweep.py in the benchmark workspace)."""
+    key = (kind, P, A, J, B, flag)
+    if key in LAUNCH:
+        return LAUNCH[key]
+    heavy = P * A * J * B >= 27
+    if kind == "segment":
+        return (16, min(_pow2(C), 64), 2) if heavy else (8, min(_pow2(C), 128), 2)
+    if flag:
+        return (8, min(_pow2(C), 32), 4) if heavy else (8, min(_pow2(C), 128), 2)
+    return (8, min(_pow2(C), 64), 2)
 
 
 def _segment(graph: EdgeGraph, Y, R, X, transpose: bool) -> torch.Tensor:
@@ -301,27 +322,30 @@ def _segment(graph: EdgeGraph, Y, R, X, transpose: bool) -> torch.Tensor:
         order, pieces, other = graph.by_neighbor, graph.neighbor_pieces, graph.centers
     else:
         order, pieces, other = graph.by_center, graph.center_pieces, graph.neighbors
-    BLOCK_C = min(_pow2(C), 32)
+    BLOCK_E, BLOCK_C, warps = _launch("segment", P, A, J, B, transpose, C)
     grid = (len(pieces), triton.cdiv(C, BLOCK_C))
     _segment_kernel[grid](
         Y, R, X, out, order, pieces, other, C,
         P=P, A=A, J=J, B=B, TRANSPOSE=transpose, UP=_pow2(U), BP=_pow2(B),
-        BLOCK_E=8, BLOCK_C=BLOCK_C,
+        BLOCK_E=BLOCK_E, BLOCK_C=BLOCK_C, num_warps=warps,
     )
     return out
 
 
 def _edge(graph: EdgeGraph, Y, R, H, G, shapes, need_y: bool, need_r: bool):
     E, P, A, J = shapes
+    if P > 3:
+        raise ValueError(f"the edge kernel supports P <= 3, got {P}")
     B, C = H.shape[2], H.shape[3]
     y_out = torch.empty((E, P, A, J), dtype=H.dtype, device=H.device) if need_y else H
     r_out = torch.empty((E, P, C), dtype=H.dtype, device=H.device) if need_r else H
-    BLOCK_E = 8
+    BLOCK_E, BLOCK_C, warps = _launch("edge", P, A, J, B, need_y, C)
     _edge_kernel[(triton.cdiv(E, BLOCK_E),)](
         Y if Y is not None else H, R if R is not None else H, H, G, y_out, r_out,
         graph.centers, graph.neighbors, E, C,
-        P=P, A=A, J=J, B=B, PP=_pow2(P), AP=_pow2(A), JP=_pow2(J),
-        NEED_Y=need_y, NEED_R=need_r, BLOCK_E=BLOCK_E, BLOCK_C=min(_pow2(C), 64),
+        P=P, A=A, J=J, B=B, AP=_pow2(A), JP=_pow2(J),
+        NEED_Y=need_y, NEED_R=need_r, BLOCK_E=BLOCK_E, BLOCK_C=BLOCK_C,
+        num_warps=warps,
     )
     return (y_out if need_y else None), (r_out if need_r else None)
 
@@ -499,26 +523,26 @@ class TrainingModel(torch.nn.Module):
         positions, cells, species = batch["positions"], batch["cells"], batch["species"]
         centers, neighbors = batch["center_indices"], batch["neighbor_indices"]
         pc = self.module.precomputer
-        with torch.no_grad():
-            vectors = (
-                positions[neighbors]
-                - positions[centers]
-                + torch.einsum(
-                    "ab,abc->ac", batch["cell_shifts"].to(cells.dtype),
-                    cells[batch["structure_pairs"]],
+        if pc.cutoff_after_mlp:
+            # all radial functions come from tables
+            bulk = shell = torch.zeros(0, dtype=torch.int64, device=positions.device)
+        else:
+            with torch.no_grad():
+                vectors = (
+                    positions[neighbors]
+                    - positions[centers]
+                    + torch.einsum(
+                        "ab,abc->ac", batch["cell_shifts"].to(cells.dtype),
+                        cells[batch["structure_pairs"]],
+                    )
                 )
-            )
-            r = torch.sqrt((vectors**2).sum(dim=-1))
-            x = r / (
-                0.1
-                + torch.exp(pc.lengthscales[species[centers]])
-                + torch.exp(pc.lengthscales[species[neighbors]])
-            )
-            s = _cutoff(r, pc.r_cut * torch.ones_like(r), pc.cutoff_width)
-            if pc.cutoff_after_mlp:
-                # all radial functions come from tables
-                bulk = shell = torch.zeros(0, dtype=torch.int64, device=r.device)
-            else:
+                r = torch.sqrt((vectors**2).sum(dim=-1))
+                x = r / (
+                    0.1
+                    + torch.exp(pc.lengthscales[species[centers]])
+                    + torch.exp(pc.lengthscales[species[neighbors]])
+                )
+                s = _cutoff(r, pc.r_cut * torch.ones_like(r), pc.cutoff_width)
                 bulk = torch.nonzero((s == 1.0) & (x < X_MAX)).squeeze(1)
                 shell = torch.nonzero((s != 1.0) | (x >= X_MAX)).squeeze(1)
         n_atoms, n_edges, n_structures = len(positions), len(centers), len(cells)
@@ -687,9 +711,8 @@ class TrainingModel(torch.nn.Module):
             q = x * ((self.n_x - 1) / X_MAX)
             factor = torch.where(x < X_MAX, s, 0.0).unsqueeze(1)
             for l, (u, du) in enumerate(self._grids(x.device)):  # noqa: E741
-                table = checkpoint(
-                    _radial_table, [mlp.radial_mlps[str(l)] for mlp in mlps], u, du,
-                    use_reentrant=False,
+                table = _radial_table(
+                    [mlp.radial_mlps[str(l)] for mlp in mlps], u, du
                 ).to(dtype)
                 width = table.shape[-1] // len(mlps)
                 for k in range(len(mlps)):
@@ -703,11 +726,7 @@ class TrainingModel(torch.nn.Module):
             bulk, shell = partition
         bulk_rows, shell_rows = segments(bulk, E), segments(shell, E)
         for l, ((u, du), n) in enumerate(zip(self._grids(x.device), bm.precomputer.n_max_l)):  # noqa: E741
-            # recomputed in the backward pass, which keeps only the grid
-            table = checkpoint(
-                _radial_table, [mlp.radial_mlps[str(l)] for mlp in mlps], u, du,
-                use_reentrant=False,
-            ).to(dtype)
+            table = _radial_table([mlp.radial_mlps[str(l)] for mlp in mlps], u, du).to(dtype)
             if n == 1:
                 lo, hi = self.z_ranges[l]
                 q = (radial_basis[l][:, 0] - lo) * ((self.n_z - 1) / (hi - lo))
