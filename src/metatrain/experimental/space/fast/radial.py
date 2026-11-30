@@ -76,7 +76,7 @@ def build_radial_table(base_model, n_u: int, n_s: int):
         return jvp(g, (x, s), (torch.ones_like(x), torch.zeros_like(s)))
 
     rows = []
-    for chunk in torch.split(xs, 256):
+    for chunk in torch.split(xs, max(1, 8192 // n_s)):
         x, s = torch.meshgrid(chunk, ss, indexing="ij")
         x, s = x.reshape(-1).contiguous(), s.reshape(-1).contiguous()
         (f, fx), (fs, fxs) = jvp(g_dx, (x, s), (torch.zeros_like(x), torch.ones_like(s)))
@@ -131,13 +131,17 @@ def build_radial_table_1d(base_model, n_z: int):
 
 
 @torch.no_grad()
-def build_pair_radial_table(base_model, n_r: int, atomic_types: List[int]):
+def build_pair_radial_table(
+    base_model, n_r: int, atomic_types: List[int], dtype: torch.dtype, low: torch.dtype
+):
     """For a fixed cutoff, where x and s depend only on the distance r and the
     atomic types of the pair, tabulate g and its derivative on a uniform grid in
-    t = r / r_cut over [0, 1], for each ordered pair of ``atomic_types``, in float64.
+    t = r / r_cut over [0, 1], for each ordered pair of ``atomic_types``, in float64,
+    and return their cubic coefficients (``cubic_coefficients``), (c0, c1) in
+    ``dtype`` and (c2, c3) in ``low``.
 
-    :return: table of shape [S * S, n_r, 2, C] holding (g, dg/dt), with the pair
-        (a, b) of indices in ``atomic_types`` at a * S + b
+    :return: (c0, c1) and (c2, c3), each [S * S, n_r - 1, 2, C], with the pair (a, b)
+        of indices in ``atomic_types`` at a * S + b
     """
     from .model import _cutoff
 
@@ -146,7 +150,7 @@ def build_pair_radial_table(base_model, n_r: int, atomic_types: List[int]):
     device = pc.lengthscales.device
     g = _radial_function(base_model)
     r = torch.linspace(0.0, pc.r_cut, n_r, dtype=torch.float64, device=device)
-    tables = []
+    c01, c23 = [], []
     for a in atomic_types:
         for b in atomic_types:
             scale = 0.1 + torch.exp(pc.lengthscales[a]) + torch.exp(pc.lengthscales[b])
@@ -157,8 +161,10 @@ def build_pair_radial_table(base_model, n_r: int, atomic_types: List[int]):
                 return torch.where((x < X_MAX).unsqueeze(1), value, 0.0)
 
             f, f_t = jvp(h, (r,), (torch.full_like(r, pc.r_cut),))
-            tables.append(torch.stack([f, f_t], dim=1))
-    return torch.stack(tables)
+            t01, t23 = cubic_coefficients(torch.stack([f, f_t], dim=1))
+            c01.append(t01.to(dtype))
+            c23.append(t23.to(low))
+    return torch.stack(c01), torch.stack(c23)
 
 
 def cubic_coefficients(table):
