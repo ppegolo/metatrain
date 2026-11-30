@@ -684,7 +684,7 @@ class TrainingModel(torch.nn.Module):
                 if n == 1:
                     radial[k].append(out[:, k * width : (k + 1) * width])
                     continue
-                exact = mlp.radial_mlps[str(l)](Gather.apply(radial_basis[l], shell_rows))
+                exact = _radial_mlp(mlp.radial_mlps[str(l)], Gather.apply(radial_basis[l], shell_rows))
                 radial[k].append(
                     torch.zeros((E, width), dtype=dtype, device=x.device)
                     .index_copy(0, bulk, from_table[:, k * width : (k + 1) * width])
@@ -814,17 +814,12 @@ def _cubic_coefficients(f: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
 
 def _evaluate_table(table: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
     """The cubic of ``table`` [n - 1, 4, C] at the positions ``q`` in node steps, [E, C]."""
-    n_intervals, _, C = table.shape
+    n_intervals = table.shape[0]
     k = q.detach().floor().clamp(0, n_intervals - 1)
     tau = q - k
     W = torch.stack([torch.ones_like(tau), tau, tau * tau, tau * tau * tau], dim=1)
-    E = len(q)
-    graph = edge_graph(
-        torch.arange(E, device=q.device), k.to(torch.int64), E, n_intervals
-    )
-    ones = torch.ones((E, 1, C), dtype=table.dtype, device=table.device)
-    Y = W.reshape(E, 1, 1, 4)
-    return four_linear(graph, "G", Y.shape, Y=Y, R=ones, H=table.unsqueeze(2)).reshape(E, C)
+    seg = segments(k.to(torch.int64), n_intervals)
+    return TableForm.apply(seg, "G", n_intervals, table, W, None)
 
 
 def _readout(bm, features: List[torch.Tensor]) -> Dict[str, Dict[int, torch.Tensor]]:
@@ -926,3 +921,184 @@ def cg_iterator(iterator, features: List[torch.Tensor], U_dict) -> List[torch.Te
         x = iteration.linear_out(tensor_product(x, x), U_dict)
         features = [f + o for f, o in zip(features, x, strict=True)]
     return features
+
+
+@triton.jit
+def _table_eval_kernel(
+    t_ptr, w_ptr, k_ptr, out_ptr, E, C,
+    J: tl.constexpr, BLOCK_E: tl.constexpr, BLOCK_C: tl.constexpr,
+):
+    """out[e, c] = sum_j W[e, j] T[k(e), j, c]."""
+    e = tl.program_id(0) * BLOCK_E + tl.arange(0, BLOCK_E)
+    c = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
+    e_mask = e < E
+    mask = e_mask[:, None] & (c < C)[None, :]
+    e = e.to(tl.int64)
+    k = tl.load(k_ptr + e, mask=e_mask, other=0).to(tl.int64)
+    acc = tl.zeros((BLOCK_E, BLOCK_C), dtype=out_ptr.dtype.element_ty)
+    for j in tl.static_range(J):
+        w = tl.load(w_ptr + e * J + j, mask=e_mask, other=0.0)
+        t = tl.load(t_ptr + (k * J + j)[:, None] * C + c[None, :], mask=mask, other=0.0)
+        acc += w[:, None] * t
+    tl.store(out_ptr + e[:, None] * C + c[None, :], acc, mask=mask)
+
+
+@triton.jit
+def _table_dot_kernel(
+    t_ptr, g_ptr, k_ptr, out_ptr, E, C,
+    J: tl.constexpr, JP: tl.constexpr, BLOCK_E: tl.constexpr, BLOCK_C: tl.constexpr,
+):
+    """out[e, j] = sum_c T[k(e), j, c] G[e, c]."""
+    e = tl.program_id(0) * BLOCK_E + tl.arange(0, BLOCK_E)
+    e_mask = e < E
+    e = e.to(tl.int64)
+    k = tl.load(k_ptr + e, mask=e_mask, other=0).to(tl.int64)
+    j = tl.arange(0, JP)
+    acc = tl.zeros((BLOCK_E, JP), dtype=out_ptr.dtype.element_ty)
+    for c0 in range(0, C, BLOCK_C):
+        c = c0 + tl.arange(0, BLOCK_C)
+        mask = e_mask[:, None] & (c < C)[None, :]
+        g = tl.load(g_ptr + e[:, None] * C + c[None, :], mask=mask, other=0.0)
+        t = tl.load(
+            t_ptr + ((k[:, None] * J + j[None, :]) * C)[:, :, None] + c[None, None, :],
+            mask=mask[:, None, :] & (j < J)[None, :, None], other=0.0,
+        )
+        acc += tl.sum(t * g[:, None, :], axis=2)
+    tl.store(
+        out_ptr + e[:, None] * J + j[None, :], acc, mask=e_mask[:, None] & (j < J)[None, :]
+    )
+
+
+@triton.jit
+def _table_grad_kernel(
+    w_ptr, g_ptr, out_ptr, order_ptr, pieces_ptr, C,
+    J: tl.constexpr, JP: tl.constexpr, BLOCK_E: tl.constexpr, BLOCK_C: tl.constexpr,
+):
+    """out[k, j, c] += sum over the edges e of a piece of the segment of k of
+    W[e, j] G[e, c]."""
+    piece = tl.program_id(0)
+    row = tl.load(pieces_ptr + 3 * piece).to(tl.int64)
+    start = tl.load(pieces_ptr + 3 * piece + 1)
+    end = tl.load(pieces_ptr + 3 * piece + 2)
+    c = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
+    c_mask = c < C
+    j = tl.arange(0, JP)
+    acc = tl.zeros((JP, BLOCK_C), dtype=out_ptr.dtype.element_ty)
+    for e0 in range(start, end, BLOCK_E):
+        i = e0 + tl.arange(0, BLOCK_E)
+        i_mask = i < end
+        e = tl.load(order_ptr + i, mask=i_mask, other=0).to(tl.int64)
+        g = tl.load(
+            g_ptr + e[:, None] * C + c[None, :],
+            mask=i_mask[:, None] & c_mask[None, :], other=0.0,
+        )
+        w = tl.load(
+            w_ptr + e[:, None] * J + j[None, :],
+            mask=i_mask[:, None] & (j < J)[None, :], other=0.0,
+        )
+        acc += tl.sum(w[:, :, None] * g[:, None, :], axis=0)
+    tl.atomic_add(
+        out_ptr + (row * J + j[:, None]) * C + c[None, :], acc,
+        mask=(j < J)[:, None] & c_mask[None, :] & (end > start),
+    )
+
+
+TABLE_ARGS = ("T", "W", "G")
+
+
+class TableForm(torch.autograd.Function):
+    """dS/d``free`` for S = sum_{e, j, c} W[e, j] T[k(e), j, c] G[e, c], with
+    T [n, J, C] a table, W [E, J] weights and G [E, C]; the argument named ``free``
+    is None. dS/dG evaluates the table. Differentiable to any order."""
+
+    @staticmethod
+    def forward(ctx, seg: Segments, free: str, n_rows: int, T, W, G):
+        ctx.seg, ctx.free, ctx.n_rows = seg, free, n_rows
+        ctx.save_for_backward(T, W, G)
+        T, W, G = (t.contiguous() if t is not None else None for t in (T, W, G))
+        k = seg.index
+        E = len(k)
+        if free == "G":
+            J, C = T.shape[1], T.shape[2]
+            out = torch.empty((E, C), dtype=T.dtype, device=T.device)
+            BLOCK_C = min(triton.next_power_of_2(C), 128)
+            _table_eval_kernel[(triton.cdiv(E, 32), triton.cdiv(C, BLOCK_C))](
+                T, W, k, out, E, C, J=J, BLOCK_E=32, BLOCK_C=BLOCK_C
+            )
+            return out
+        if free == "W":
+            J, C = T.shape[1], T.shape[2]
+            out = torch.empty((E, J), dtype=T.dtype, device=T.device)
+            _table_dot_kernel[(triton.cdiv(E, 16),)](
+                T, G, k, out, E, C, J=J, JP=triton.next_power_of_2(J), BLOCK_E=16,
+                BLOCK_C=min(triton.next_power_of_2(C), 64),
+            )
+            return out
+        J, C = W.shape[1], G.shape[1]
+        out = torch.zeros((n_rows, J, C), dtype=G.dtype, device=G.device)
+        BLOCK_C = min(triton.next_power_of_2(C), 64)
+        _table_grad_kernel[(len(seg.pieces), triton.cdiv(C, BLOCK_C))](
+            W, G, out, seg.order, seg.pieces, C, J=J, JP=triton.next_power_of_2(J),
+            BLOCK_E=16, BLOCK_C=BLOCK_C,
+        )
+        return out
+
+    @staticmethod
+    def backward(ctx, grad):
+        args = dict(zip(TABLE_ARGS, ctx.saved_tensors))
+        args[ctx.free] = grad
+        grads = []
+        for k, name in enumerate(TABLE_ARGS):
+            if name == ctx.free or not ctx.needs_input_grad[3 + k]:
+                grads.append(None)
+                continue
+            inputs = dict(args)
+            inputs[name] = None
+            grads.append(TableForm.apply(ctx.seg, name, ctx.n_rows, *inputs.values()))
+        return (None, None, None, *grads)
+
+
+def _split_tf32(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """x = hi + lo with hi exactly representable in TF32 (10 mantissa bits)."""
+    hi = (x.view(torch.int32) & -8192).view(torch.float32)
+    return hi, x - hi
+
+
+class Matmul3xTF32(torch.autograd.Function):
+    """A @ B for float32 matrices as hi_A hi_B + hi_A lo_B + lo_A hi_B with TF32
+    tensor cores, to about float32 accuracy; the backward pass is the same
+    product, so that it differentiates to any order."""
+
+    @staticmethod
+    def forward(ctx, A: torch.Tensor, B: torch.Tensor):
+        ctx.save_for_backward(A, B)
+        a_hi, a_lo = _split_tf32(A.contiguous())
+        b_hi, b_lo = _split_tf32(B.contiguous())
+        previous = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = True
+        try:
+            return a_hi @ b_hi + (a_hi @ b_lo + a_lo @ b_hi)
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = previous
+
+    @staticmethod
+    def backward(ctx, grad):
+        A, B = ctx.saved_tensors
+        grad_a = grad_b = None
+        if ctx.needs_input_grad[0]:
+            grad_a = Matmul3xTF32.apply(grad, B.T)
+        if ctx.needs_input_grad[1]:
+            grad_b = Matmul3xTF32.apply(A.T, grad)
+        return grad_a, grad_b
+
+
+def _radial_mlp(sequential, h: torch.Tensor) -> torch.Tensor:
+    """A radial MLP, with ``Matmul3xTF32`` for the float32 layers with more than a
+    few inputs."""
+    for layer in sequential:
+        if isinstance(layer, torch.nn.SiLU) or h.dtype != torch.float32 or h.shape[1] < 16:
+            h = layer(h)
+        else:
+            w = layer.linear_layer.weight
+            h = Matmul3xTF32.apply(h, w.T) * layer.n_feat_in ** (-0.5)
+    return h
