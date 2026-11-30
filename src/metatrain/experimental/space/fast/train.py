@@ -29,17 +29,21 @@ from .radial import X_MAX, spline_intervals, z_ranges
 
 
 class EdgeGraph(NamedTuple):
-    """Edges sorted by center and by neighbor, as segments of each center and of each
-    neighbor."""
+    """Edges sorted by center and by neighbor, with the segments of each center and of
+    each neighbor split into pieces of at most ``PIECE`` edges, as rows of (atom, start,
+    end) in the sorted order."""
 
     centers: torch.Tensor
     neighbors: torch.Tensor
     by_center: torch.Tensor
-    center_segments: torch.Tensor
+    center_pieces: torch.Tensor
     by_neighbor: torch.Tensor
-    neighbor_segments: torch.Tensor
+    neighbor_pieces: torch.Tensor
     n_centers: int
     n_neighbors: int
+
+
+PIECE = 64
 
 
 def edge_graph(
@@ -50,41 +54,50 @@ def edge_graph(
     n_neighbors = n_centers if n_neighbors < 0 else n_neighbors
     centers, neighbors = centers.contiguous(), neighbors.contiguous()
 
-    def segments(index, n):
+    def pieces(index, n):
         order = torch.argsort(index, stable=True)
-        bounds = torch.arange(n + 1, device=index.device, dtype=index.dtype)
-        return order, torch.searchsorted(index[order], bounds).to(torch.int32)
+        atoms = torch.arange(n + 1, device=index.device, dtype=index.dtype)
+        segments = torch.searchsorted(index[order], atoms)
+        counts = segments[1:] - segments[:-1]
+        n_pieces = (counts + PIECE - 1) // PIECE
+        first = torch.cumsum(n_pieces, 0) - n_pieces
+        total = int(first[-1] + n_pieces[-1]) if n > 0 else 0
+        owner = torch.repeat_interleave(atoms[:-1], n_pieces, output_size=total)
+        start = segments[owner] + (torch.arange(total, device=index.device) - first[owner]) * PIECE
+        end = torch.minimum(start + PIECE, segments[owner + 1])
+        return order, torch.stack([owner, start, end], dim=1).to(torch.int32).contiguous()
 
-    by_center, center_segments = segments(centers, n_centers)
-    by_neighbor, neighbor_segments = segments(neighbors, n_neighbors)
+    by_center, center_pieces = pieces(centers, n_centers)
+    by_neighbor, neighbor_pieces = pieces(neighbors, n_neighbors)
     return EdgeGraph(
-        centers, neighbors, by_center, center_segments, by_neighbor, neighbor_segments,
+        centers, neighbors, by_center, center_pieces, by_neighbor, neighbor_pieces,
         n_centers, n_neighbors,
     )
 
 
 @triton.jit
 def _segment_kernel(
-    y_ptr, r_ptr, x_ptr, out_ptr, order_ptr, segments_ptr, other_ptr,
+    y_ptr, r_ptr, x_ptr, out_ptr, order_ptr, pieces_ptr, other_ptr,
     C,
     P: tl.constexpr, A: tl.constexpr, J: tl.constexpr, B: tl.constexpr,
     TRANSPOSE: tl.constexpr, UP: tl.constexpr, BP: tl.constexpr,
     BLOCK_E: tl.constexpr, BLOCK_C: tl.constexpr,
 ):
-    """out[atom, u, b, c] = sum over the edges e of the atom of
-    sum_{p, v} Y[e, p, u, v] R[e, p, c] X[other(e), v, b, c], with (u, v) = (a, j), or
-    (j, a) if TRANSPOSE."""
+    """out[atom, u, b, c] += sum over the edges e of a piece of the segment of the atom
+    of sum_{p, v} Y[e, p, u, v] R[e, p, c] X[other(e), v, b, c], with (u, v) = (a, j),
+    or (j, a) if TRANSPOSE."""
     U: tl.constexpr = J if TRANSPOSE else A
     V: tl.constexpr = A if TRANSPOSE else J
-    atom = tl.program_id(0)
+    piece = tl.program_id(0)
+    atom = tl.load(pieces_ptr + 3 * piece)
     c = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
     c_mask = c < C
     u = tl.arange(0, UP)
     b = tl.arange(0, BP)
     u_mask = u < U
     b_mask = b < B
-    start = tl.load(segments_ptr + atom)
-    end = tl.load(segments_ptr + atom + 1)
+    start = tl.load(pieces_ptr + 3 * piece + 1)
+    end = tl.load(pieces_ptr + 3 * piece + 2)
     acc = tl.zeros((UP, BP, BLOCK_C), dtype=out_ptr.dtype.element_ty)
     for e0 in range(start, end, BLOCK_E):
         k = e0 + tl.arange(0, BLOCK_E)
@@ -112,8 +125,8 @@ def _segment_kernel(
                 other=0.0,
             )
             acc += tl.sum(w[:, :, None, :] * x[:, None, :, :], axis=0)
-    out_off = ((atom * U + u[:, None, None]) * B + b[None, :, None]) * C + c[None, None, :]
-    tl.store(
+    out_off = ((atom.to(tl.int64) * U + u[:, None, None]) * B + b[None, :, None]) * C + c[None, None, :]
+    tl.atomic_add(
         out_ptr + out_off, acc,
         mask=u_mask[:, None, None] & b_mask[None, :, None] & c_mask[None, None, :],
     )
@@ -199,15 +212,15 @@ def _segment(graph: EdgeGraph, Y, R, X, transpose: bool) -> torch.Tensor:
     B, C = X.shape[2], X.shape[3]
     U = J if transpose else A
     n_out = graph.n_neighbors if transpose else graph.n_centers
-    out = torch.empty((n_out, U, B, C), dtype=R.dtype, device=R.device)
+    out = torch.zeros((n_out, U, B, C), dtype=R.dtype, device=R.device)
     if transpose:
-        order, segments, other = graph.by_neighbor, graph.neighbor_segments, graph.centers
+        order, pieces, other = graph.by_neighbor, graph.neighbor_pieces, graph.centers
     else:
-        order, segments, other = graph.by_center, graph.center_segments, graph.neighbors
+        order, pieces, other = graph.by_center, graph.center_pieces, graph.neighbors
     BLOCK_C = min(_pow2(C), 32)
-    grid = (n_out, triton.cdiv(C, BLOCK_C))
+    grid = (len(pieces), triton.cdiv(C, BLOCK_C))
     _segment_kernel[grid](
-        Y, R, X, out, order, segments, other, C,
+        Y, R, X, out, order, pieces, other, C,
         P=P, A=A, J=J, B=B, TRANSPOSE=transpose, UP=_pow2(U), BP=_pow2(B),
         BLOCK_E=8, BLOCK_C=BLOCK_C,
     )
@@ -507,9 +520,9 @@ class TrainingModel(torch.nn.Module):
         features = uncouple_features_all(
             features, bm.k_max_l, U_dict, bm.l_max, bm.padded_l_list
         )
-        features = bm.cg_iterator(features, U_dict)
+        features = cg_iterator(bm.cg_iterator, features, U_dict)
 
-        for mp, cg_iterator, radial in zip(
+        for mp, iterator, radial in zip(
             bm.equivariant_message_passers,
             bm.generalized_cg_iterators,
             radial_layers[1:],
@@ -537,7 +550,7 @@ class TrainingModel(torch.nn.Module):
                 pooled.append(message * (mp.message_scaling / math.sqrt(d)))
             features_out = mp.linear_out(pooled, U_dict)
             features = [fi + fo for fi, fo in zip(features_in, features_out, strict=True)]
-            features = cg_iterator(features, U_dict)
+            features = cg_iterator(iterator, features, U_dict)
 
         features = couple_features_all(features, U_dict, bm.l_max, bm.padded_l_list)
         return _readout(bm, features)
@@ -598,3 +611,85 @@ def _readout(bm, features: List[torch.Tensor]) -> Dict[str, Dict[int, torch.Tens
     for output_name, llf in last_layer_feature_dict.items():
         return_dict[f"{output_name}__llf"] = {l: t for l, t in enumerate(llf)}  # noqa: E741
     return return_dict
+
+
+@triton.jit
+def _matrix_product_kernel(
+    a_ptr, b_ptr, out_ptr, scale_ptr, N, C,
+    D: tl.constexpr, TA: tl.constexpr, TB: tl.constexpr,
+    BLOCK_N: tl.constexpr, BLOCK_C: tl.constexpr,
+):
+    """out[n, i, k, c] = scale sum_j op(A)[n, i, j, c] op(B)[n, j, k, c], with op the
+    transpose of the two middle dimensions if TA (TB); all [N, D, D, C]."""
+    n = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    c = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
+    mask = (n < N)[:, None] & (c < C)[None, :]
+    base = (n.to(tl.int64) * D * D * C)[:, None] + c[None, :]
+    scale = tl.load(scale_ptr)
+    for i in tl.static_range(D):
+        for k in tl.static_range(D):
+            acc = tl.zeros((BLOCK_N, BLOCK_C), dtype=out_ptr.dtype.element_ty)
+            for j in tl.static_range(D):
+                a_off = (j * D + i) if TA else (i * D + j)
+                b_off = (k * D + j) if TB else (j * D + k)
+                a = tl.load(a_ptr + base + a_off * C, mask=mask, other=0.0)
+                b = tl.load(b_ptr + base + b_off * C, mask=mask, other=0.0)
+                acc += a * b
+            tl.store(out_ptr + base + (i * D + k) * C, acc * scale, mask=mask)
+
+
+class MatrixProduct(torch.autograd.Function):
+    """scale op(A) op(B) for [N, D, D, C] stacks of D x D matrices, one per atom and
+    channel, with op the transpose if ``ta`` (``tb``); differentiable to any order."""
+
+    @staticmethod
+    def forward(ctx, A, B, ta: bool, tb: bool, scale: float):
+        ctx.save_for_backward(A, B)
+        ctx.ta, ctx.tb, ctx.scale = ta, tb, scale
+        A, B = A.contiguous(), B.contiguous()
+        N, D, _, C = A.shape
+        out = torch.empty_like(A)
+        scale_tensor = torch.full((1,), scale, dtype=A.dtype, device=A.device)
+        BLOCK_C = min(triton.next_power_of_2(max(C, 1)), 64)
+        grid = (triton.cdiv(N, 16), triton.cdiv(C, BLOCK_C))
+        _matrix_product_kernel[grid](
+            A, B, out, scale_tensor, N, C, D=D, TA=ta, TB=tb, BLOCK_N=16, BLOCK_C=BLOCK_C
+        )
+        return out
+
+    @staticmethod
+    def backward(ctx, grad):
+        A, B = ctx.saved_tensors
+        ta, tb, scale = ctx.ta, ctx.tb, ctx.scale
+        grad_a = grad_b = None
+        # out = op(A) op(B): d op(A) = G op(B)^T, d op(B) = op(A)^T G
+        if ctx.needs_input_grad[0]:
+            if ta:
+                grad_a = MatrixProduct.apply(B, grad, tb, True, scale)
+            else:
+                grad_a = MatrixProduct.apply(grad, B, False, not tb, scale)
+        if ctx.needs_input_grad[1]:
+            if tb:
+                grad_b = MatrixProduct.apply(grad, A, True, ta, scale)
+            else:
+                grad_b = MatrixProduct.apply(A, grad, not ta, False, scale)
+        return grad_a, grad_b, None, None, None
+
+
+def tensor_product(u1: List[torch.Tensor], u2: List[torch.Tensor]) -> List[torch.Tensor]:
+    """``modules.tensor_product.tensor_product`` with ``MatrixProduct``."""
+    return [
+        MatrixProduct.apply(a, b, False, False, 1.0 / math.sqrt(a.shape[-2]))
+        if a.shape[-1] > 0
+        else a * b
+        for a, b in zip(u1, u2, strict=True)
+    ]
+
+
+def cg_iterator(iterator, features: List[torch.Tensor], U_dict) -> List[torch.Tensor]:
+    """``CGIterator.forward`` with ``tensor_product``."""
+    for iteration in iterator.cg_iterations:
+        x = iteration.linear_in(iteration.rmsnorm(features), U_dict)
+        x = iteration.linear_out(tensor_product(x, x), U_dict)
+        features = [f + o for f, o in zip(features, x, strict=True)]
+    return features
