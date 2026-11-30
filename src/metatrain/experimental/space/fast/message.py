@@ -57,8 +57,9 @@ def _r_offsets(offsets: List[int]) -> List[int]:
 
 class RadialTables:
     """The radial tables of one layer: ``table_2d`` [n_u, n_s, 4, C2] in (x, s) and
-    ``table_1d`` [n_z, 2, C1] in t; bit l of ``one_d`` selects the 1D table for order
-    l. Either table may be stored channel-major.
+    ``table_1d`` [n_z - 1, 4, C1], the cubic coefficients of its intervals in t; bit l
+    of ``one_d`` selects the 1D table for order l. Either table may be stored
+    channel-major.
 
     With ``pair``, for a fixed cutoff, the radial functions of all orders are cubics in
     t = r / r_cut on n_r - 1 intervals for each pair of atomic types, the edge
@@ -79,7 +80,7 @@ class RadialTables:
             t1_args = (t1, t1.shape[1] + 1, t1.stride(1), t1.stride(0))
             S1C, S1Q = t1.stride(3), t1.stride(2)
         else:
-            t1_args = (t1, t1.shape[0], t1.stride(0), 0)
+            t1_args = (t1, t1.shape[0] + 1, t1.stride(0), 0)
             S1C, S1Q = t1.stride(2), t1.stride(1)
         args = (t2, t2.shape[0], t2.shape[1], t2.stride(0), t2.stride(1), X_MAX, *t1_args)
         kwargs = {
@@ -563,7 +564,7 @@ def _density_edge_backward_kernel(
 
 
 def _density_table_args(table, pair: bool = False):
-    """A [n_u, n_s, 4, C] table in (x, s), a [n_z, 2, C] table in t, or with ``pair``
+    """A [n_u, n_s, 4, C] table in (x, s), a [n_z - 1, 4, C] table in t, or with ``pair``
     the cubic coefficients ((c0, c1), (c2, c3)) in t, each [P, n_r - 1, 2, C]."""
     if pair:
         table, table_23 = table
@@ -571,7 +572,7 @@ def _density_table_args(table, pair: bool = False):
         kwargs = {"STRIDE_C": table.stride(3), "STRIDE_Q": table.stride(2)}
         return args, {**kwargs, "ONE_D": True, "PAIR": True}
     if table.dim() == 3:
-        args = (table, table, table.shape[0], 1, table.stride(0), 0, X_MAX)
+        args = (table, table, table.shape[0] + 1, 1, table.stride(0), 0, X_MAX)
         kwargs = {"STRIDE_C": table.stride(2), "STRIDE_Q": table.stride(1)}
         return args, {**kwargs, "ONE_D": True, "PAIR": False}
     args = (table, table, table.shape[0], table.shape[1], table.stride(0), table.stride(1), X_MAX)

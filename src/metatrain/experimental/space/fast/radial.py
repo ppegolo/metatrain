@@ -49,38 +49,39 @@ def _radial_function(base_model):
 X_MAX = 10.0
 
 
-def x_to_u(x):
-    """Grid coordinate: uniform in u = log(1 + x) puts more nodes at small x, where
-    the basis functions are largest and most curved."""
-    return torch.log1p(x)
+def spline_intervals(base_model) -> int:
+    """Number of intervals of the basis spline, uniform on [0, X_MAX]: a table grid
+    uniform in x with a multiple of this number of intervals has the knots of the
+    spline as nodes, so that the tabulated functions are smooth within each cell."""
+    positions = base_model.precomputer.spliner.spline_positions
+    assert abs(float(positions[-1]) - X_MAX) < 1e-9 and float(positions[0]) == 0.0
+    return len(positions) - 1
 
 
 @torch.no_grad()
 def build_radial_table(base_model, n_u: int, n_s: int):
-    """Tabulate g and its derivatives on a uniform (u, s) grid, in float64.
+    """Tabulate g and its derivatives on a uniform (x, s) grid, in float64.
 
-    :return: table of shape [n_u, n_s, 4, C] holding (g, dg/du, dg/ds, d2g/duds)
+    :return: table of shape [n_u, n_s, 4, C] holding (g, dg/dx, dg/ds, d2g/dxds)
     """
     base_model = copy.deepcopy(base_model).to(torch.float64)
     device = base_model.precomputer.lengthscales.device
     g = _radial_function(base_model)
-    us = torch.linspace(
-        0.0, float(x_to_u(torch.tensor(X_MAX))), n_u, dtype=torch.float64, device=device
-    )
     # the basis spline is defined on [0, X_MAX), where it decays to zero
-    xs = torch.expm1(us).clamp(max=X_MAX - 1e-9)
+    xs = torch.linspace(0.0, X_MAX, n_u, dtype=torch.float64, device=device)
+    xs = xs.clamp(max=X_MAX - 1e-9)
     ss = torch.linspace(0.0, 1.0, n_s, dtype=torch.float64, device=device)
-    x, s = torch.meshgrid(xs, ss, indexing="ij")
-    x, s = x.reshape(-1), s.reshape(-1)
-    dx_du = 1.0 + x
-    zeros = torch.zeros_like(x)
 
-    def g_du(x, s):
-        return jvp(g, (x, s), (dx_du, zeros))
+    def g_dx(x, s):
+        return jvp(g, (x, s), (torch.ones_like(x), torch.zeros_like(s)))
 
-    (f, fx), (fs, fxs) = jvp(g_du, (x, s), (zeros, torch.ones_like(x)))
-    table = torch.stack([f, fx, fs, fxs], dim=1)
-    return table.reshape(n_u, n_s, 4, -1)
+    rows = []
+    for chunk in torch.split(xs, 256):
+        x, s = torch.meshgrid(chunk, ss, indexing="ij")
+        x, s = x.reshape(-1).contiguous(), s.reshape(-1).contiguous()
+        (f, fx), (fs, fxs) = jvp(g_dx, (x, s), (torch.zeros_like(x), torch.ones_like(s)))
+        rows.append(torch.stack([f, fx, fs, fxs], dim=1).reshape(len(chunk), n_s, 4, -1))
+    return torch.cat(rows)
 
 
 def z_ranges(base_model, n_samples: int = 100001) -> List[Tuple[float, float]]:
@@ -189,9 +190,9 @@ def _hermite(t):
 def evaluate_radial_table_reference(table, x, s):
     """Pure PyTorch bicubic Hermite evaluation (memory hungry, for testing)."""
     n_x, n_s = table.shape[0], table.shape[1]
-    hx = float(x_to_u(torch.tensor(X_MAX))) / (n_x - 1)
+    hx = X_MAX / (n_x - 1)
     hs = 1.0 / (n_s - 1)
-    u_grid = x_to_u(x) / hx
+    u_grid = x / hx
     ix = torch.clamp(u_grid.floor().long(), 0, n_x - 2)
     i_s = torch.clamp((s / hs).floor().long(), 0, n_s - 2)
     t = (u_grid - ix).unsqueeze(1)
@@ -226,7 +227,7 @@ def _hermite_derivative_weights(t):
 
 @triton.jit
 def _load_node(ptr, mask):
-    """(g, dg/du, dg/ds, d2g/duds) at one table node, from a [channels, 4] tile."""
+    """(g, dg/dx, dg/ds, d2g/dxds) at one table node, from a [channels, 4] tile."""
     T = tl.load(ptr, mask=mask, other=0.0)
     even, odd = tl.split(tl.reshape(T, (T.shape[0], 2, 2)))
     f, fs = tl.split(even)
@@ -243,11 +244,11 @@ def _table_row(
 
     Each node of the table is read as a [channels, 4] tile, a single vector load per
     channel when the table is stored channel-major (STRIDE_Q == 1)."""
-    inv_hu = (n_u - 1.0) / tl.log(1.0 + x_max)
+    inv_hu = (n_u - 1.0) / x_max
     inv_hs = n_s - 1.0
     hu = 1.0 / inv_hu
     hs = 1.0 / inv_hs
-    u = tl.log(1.0 + x) * inv_hu
+    u = x * inv_hu
     iu = tl.minimum(tl.maximum(tl.floor(u), 0.0), n_u - 2.0)
     v = s * inv_hs
     iv = tl.minimum(tl.maximum(tl.floor(v), 0.0), n_s - 2.0)
@@ -275,7 +276,7 @@ def _table_row(
             f0, fu0, fv0, fuv0 = _load_node(edge, mask)
             f1, fu1, fv1, fuv1 = _load_node(edge + stride_u, mask)
             value = pu0 * f0 + mu0 * fu0 + pu1 * f1 + mu1 * fu1
-            d_dx = (dpu0 * f0 + dmu0 * fu0 + dpu1 * f1 + dmu1 * fu1) * (inv_hu / (1.0 + x))
+            d_dx = (dpu0 * f0 + dmu0 * fu0 + dpu1 * f1 + dmu1 * fu1) * inv_hu
             d_ds = pu0 * fv0 + mu0 * fuv0 + pu1 * fv1 + mu1 * fuv1
         else:
             q2 = tl.arange(0, 2)
@@ -306,7 +307,7 @@ def _table_row(
             db0 = dpu0 * fv00 + dmu0 * fuv00 + dpu1 * fv10 + dmu1 * fuv10
             da1 = dpu0 * f01 + dmu0 * fu01 + dpu1 * f11 + dmu1 * fu11
             db1 = dpu0 * fv01 + dmu0 * fuv01 + dpu1 * fv11 + dmu1 * fuv11
-            d_dx = (pv0 * da0 + mv0 * db0 + pv1 * da1 + mv1 * db1) * (inv_hu / (1.0 + x))
+            d_dx = (pv0 * da0 + mv0 * db0 + pv1 * da1 + mv1 * db1) * inv_hu
             d_ds = (dpv0 * a0 + dmv0 * b0 + dpv1 * a1 + dmv1 * b1) * inv_hs
     return value, d_dx, d_ds
 
@@ -314,22 +315,21 @@ def _table_row(
 @triton.jit
 def _table_1d_row(T_ptr, t, col, c_mask, n_z, stride_z, STRIDE_C: tl.constexpr,
                   STRIDE_Q: tl.constexpr, GRADS: tl.constexpr):
-    """g(t)[col] for one edge, and with GRADS also dg/dt, from a [n_z, 2, C] table."""
+    """g(t)[col] for one edge, and with GRADS also dg/dt, from the cubic coefficients
+    (c0, c1, c2, c3) of the n_z - 1 intervals, a [n_z - 1, 4, C] table."""
     inv_h = n_z - 1.0
     v = t * inv_h
     iz = tl.minimum(tl.maximum(tl.floor(v), 0.0), n_z - 2.0)
     w = v - iz
-    p0, m0, p1, m1 = _hermite_weights(w)
-    m0, m1 = m0 / inv_h, m1 / inv_h
-    q = tl.arange(0, 2)
+    q = tl.arange(0, 4)
     ptr = T_ptr + iz.to(tl.int32) * stride_z + col[:, None] * STRIDE_C + q[None, :] * STRIDE_Q
-    f0, ft0 = tl.split(tl.load(ptr, mask=c_mask[:, None], other=0.0))
-    f1, ft1 = tl.split(tl.load(ptr + stride_z, mask=c_mask[:, None], other=0.0))
-    value = p0 * f0 + m0 * ft0 + p1 * f1 + m1 * ft1
+    c = tl.load(ptr, mask=c_mask[:, None], other=0.0)
+    c02, c13 = tl.split(tl.reshape(c, (c.shape[0], 2, 2)))
+    c0, c2 = tl.split(c02)
+    c1, c3 = tl.split(c13)
+    value = c0 + w * (c1 + w * (c2 + w * c3))
     if GRADS:
-        dp0, dm0, dp1, dm1 = _hermite_derivative_weights(w)
-        d_dt = (dp0 * f0 + dm0 / inv_h * ft0 + dp1 * f1 + dm1 / inv_h * ft1) * inv_h
-        return value, d_dt
+        return value, (c1 + w * (2.0 * c2 + 3.0 * w * c3)) * inv_h
     return value, value
 
 
