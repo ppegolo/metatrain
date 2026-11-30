@@ -12,7 +12,8 @@ from .physical_basis import get_physical_basis_spliner
 class Precomputer(torch.nn.Module):
     """Precomputes quantities shared across all message-passing steps.
 
-    This includes spherical harmonics, radial basis functions (with cutoff),
+    This includes spherical harmonics, radial basis functions (with the cutoff
+    function, unless ``cutoff_after_mlp``, in which case it is returned separately),
     and optionally adaptive cutoffs for neighbor selection.
     """
 
@@ -25,8 +26,10 @@ class Precomputer(torch.nn.Module):
         all_species,
         use_sphericart,
         num_neighbors_adaptive,
+        cutoff_after_mlp: bool = False,
     ):
         super().__init__()
+        self.cutoff_after_mlp = cutoff_after_mlp
 
         self.n_max_l, self.spliner = get_physical_basis_spliner(
             max_eigenvalue, cutoff, normalize=True
@@ -139,7 +142,8 @@ class Precomputer(torch.nn.Module):
             x.unsqueeze(1) < 10.0, self.spliner.compute(capped_x), 0.0
         )
         cutoff_multiplier = cutoff_func(r, pair_cutoffs, self.cutoff_width)
-        radial_functions = radial_functions * cutoff_multiplier.unsqueeze(1)
+        if not self.cutoff_after_mlp:
+            radial_functions = radial_functions * cutoff_multiplier.unsqueeze(1)
         radial_basis = torch.split(radial_functions, self.n_max_l, dim=1)
 
         return (
@@ -149,6 +153,7 @@ class Precomputer(torch.nn.Module):
             neighbor_species,
             spherical_harmonics,
             radial_basis,
+            cutoff_multiplier,
         )
 
 

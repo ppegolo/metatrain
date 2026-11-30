@@ -132,6 +132,13 @@ class RadialBasisHypers(TypedDict):
     mlp_expansion_ratio: int = 4
     """Expansion ratio for the radial MLP hidden layers."""
 
+    cutoff_after_mlp: bool = False
+    """Multiply the outputs of the radial MLPs by the cutoff function, instead of
+    their inputs. The radial functions are then the cutoff function times a function of
+    the scaled distance alone, which the fast training path tabulates exactly at
+    every step; with the cutoff on the inputs, the edges in the cutoff region need the
+    MLPs themselves, which take most of the training time."""
+
 
 ###########################
 #  MODEL HYPERPARAMETERS  #
