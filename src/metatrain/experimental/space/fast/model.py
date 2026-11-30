@@ -429,6 +429,8 @@ class FastSPACE(torch.nn.Module):
             with torch.cuda.stream(self.side_stream):
                 for g in range(len(features)):
                     if g != main:
+                        # the input, allocated on the current stream, is read here
+                        features[g].record_stream(self.side_stream)
                         features[g] = self._cg_chain(block, g, features[g])
             features[main] = self._cg_chain(block, main, features[main])
             current.wait_stream(self.side_stream)
