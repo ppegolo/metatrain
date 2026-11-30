@@ -1081,6 +1081,17 @@ def _split_tf32(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     return hi, lo
 
 
+def _mm_3xtf32(a_hi, a_lo, b_hi, b_lo) -> torch.Tensor:
+    previous = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = True
+    try:
+        out = a_lo @ b_hi
+        out.addmm_(a_hi, b_lo)
+        return out.addmm_(a_hi, b_hi)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous
+
+
 class Matmul3xTF32(torch.autograd.Function):
     """A @ B for float32 matrices as hi_A hi_B + hi_A lo_B + lo_A hi_B with TF32
     tensor cores, to about float32 accuracy; the backward pass is the same
@@ -1088,26 +1099,26 @@ class Matmul3xTF32(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, A: torch.Tensor, B: torch.Tensor):
-        ctx.save_for_backward(A, B)
-        a_hi, a_lo = _split_tf32(A.contiguous())
-        b_hi, b_lo = _split_tf32(B.contiguous())
-        previous = torch.backends.cuda.matmul.allow_tf32
-        torch.backends.cuda.matmul.allow_tf32 = True
-        try:
-            out = a_lo @ b_hi
-            out.addmm_(a_hi, b_lo)
-            return out.addmm_(a_hi, b_hi)
-        finally:
-            torch.backends.cuda.matmul.allow_tf32 = previous
+        a_hi, a_lo = _split_tf32(A)
+        b_hi, b_lo = _split_tf32(B)
+        ctx.save_for_backward(A, B, a_hi, a_lo, b_hi, b_lo)
+        return _mm_3xtf32(a_hi, a_lo, b_hi, b_lo)
 
     @staticmethod
     def backward(ctx, grad):
-        A, B = ctx.saved_tensors
+        A, B, a_hi, a_lo, b_hi, b_lo = ctx.saved_tensors
         grad_a = grad_b = None
+        if torch.is_grad_enabled():
+            if ctx.needs_input_grad[0]:
+                grad_a = Matmul3xTF32.apply(grad, B.T)
+            if ctx.needs_input_grad[1]:
+                grad_b = Matmul3xTF32.apply(A.T, grad)
+            return grad_a, grad_b
+        g_hi, g_lo = _split_tf32(grad)
         if ctx.needs_input_grad[0]:
-            grad_a = Matmul3xTF32.apply(grad, B.T)
+            grad_a = _mm_3xtf32(g_hi, g_lo, b_hi.T, b_lo.T)
         if ctx.needs_input_grad[1]:
-            grad_b = Matmul3xTF32.apply(A.T, grad)
+            grad_b = _mm_3xtf32(a_hi.T, a_lo.T, g_hi, g_lo)
         return grad_a, grad_b
 
 
@@ -1120,8 +1131,8 @@ def _radial_mlp(sequential, h: torch.Tensor) -> torch.Tensor:
         elif h.dtype != torch.float32 or h.shape[1] < 16:
             h = layer(h)
         else:
-            w = layer.linear_layer.weight
-            h = Matmul3xTF32.apply(h, w.T) * layer.n_feat_in ** (-0.5)
+            w = layer.linear_layer.weight * layer.n_feat_in ** (-0.5)
+            h = Matmul3xTF32.apply(h, w.T)
     return h
 
 
