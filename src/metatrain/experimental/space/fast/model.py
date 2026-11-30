@@ -17,6 +17,7 @@ from .message import EdgeIndex, EquivariantMessage, GroupSpec, InvariantDensity,
 from .radial import (
     build_pair_radial_table,
     cubic_coefficients,
+    radial_mlps,
     build_radial_table,
     build_radial_table_1d,
     spline_intervals,
@@ -41,8 +42,9 @@ class FastSPACE(torch.nn.Module):
         compile: bool = False,
         cuda_graphs: bool = False,
         n_z: int = 4096,
-        n_r: int = 2048,
+        n_r: int = 1024,
         atomic_types: Optional[List[int]] = None,
+        max_pair_table_gb: float = 2.0,
     ) -> None:
         super().__init__()
         self.base = base_model
@@ -64,89 +66,38 @@ class FastSPACE(torch.nn.Module):
                 f"the fast SPACE kernels support l_max <= 3, this model has {l_max}"
             )
         n_max_l = base_model.precomputer.n_max_l
-        one_d = [n == 1 for n in n_max_l]
-        # column of the channels of order l in the table it reads, within a layer
-        self.radial_offsets = [
-            sum(k for k, o in zip(k_max_l[:l], one_d[:l]) if o == one_d[l])
-            for l in range(l_max + 1)  # noqa: E741
-        ]
         ranges = z_ranges(base_model)
         self.z_min = [lo for lo, _ in ranges]
         self.z_inv_span = [1.0 / (hi - lo) if hi > lo else 0.0 for lo, hi in ranges]
         self.phi_columns = [sum(n_max_l[:l]) for l in range(l_max + 1)]  # noqa: E741
 
         # with a fixed cutoff, x and s are functions of r for each pair of atomic types:
-        # with the types given, the radial functions are tabulated in r per pair of
-        # these types, whose memory grows as their number squared
-        self.pair = (
-            base_model.precomputer.num_neighbors_adaptive is None
-            and atomic_types is not None
-        )
+        # the radial functions are tabulated in r per pair of the types given, or of
+        # the types met so far, as long as these tables fit in ``max_pair_table_gb``;
+        # otherwise one (x, s) table serves all types
+        self.n_u = 2 * spline_intervals(base_model) + 1 if n_u is None else n_u
+        self.n_s, self.n_z, self.n_r = n_s, n_z, n_r
+        self.fixed_types = atomic_types is not None
+        self.max_pair_table_bytes = max_pair_table_gb * 2**30
+        self.pair = base_model.precomputer.num_neighbors_adaptive is None
+        self.pair_types: List[int] = [] if atomic_types is None else list(atomic_types)
         self.type_index = base_model.species_to_species_index
-        self.pair_types: List[int] = []
-        if self.pair:
-            assert atomic_types is not None
-            # other types map to -1
-            self.pair_types = list(atomic_types)
-            self.type_index = torch.full_like(self.type_index, -1)
-            for i, z in enumerate(self.pair_types):
-                self.type_index[z] = i
-            # the quadratic and cubic coefficients, which carry little of the value and
-            # of the derivative, are stored in half precision with float32 models
-            c01, c23 = cubic_coefficients(
-                build_pair_radial_table(base_model, n_r, self.pair_types)
+        self.radial_tables: List[RadialTables] = []
+        self.groups = [
+            GroupSpec(
+                d=base_model.padded_l_list[g] + 1,
+                L=g + 1,
+                K=k_max_l[g] - (k_max_l[g + 1] if g < l_max else 0),
+                r_offsets=[],
+                padded_l=base_model.padded_l_list[g],
             )
-            low = torch.float16 if dtype == torch.float32 else dtype
-            self.radial_offsets = [sum(k_max_l[:l]) for l in range(l_max + 1)]  # noqa: E741
-            self.radial_tables = [
-                RadialTables(_channel_major(t23.to(low)), _channel_major(t01.to(dtype)), 0, pair=True)
-                for t01, t23 in zip(
-                    torch.split(c01, sum(k_max_l), dim=-1), torch.split(c23, sum(k_max_l), dim=-1)
-                )
-            ]
-        else:
-            # channel-major storage: the kernels read each node as one vector per channel
-            if n_u is None:
-                n_u = 2 * spline_intervals(base_model) + 1
-            table_2d = build_radial_table(base_model, n_u, n_s).to(dtype)
-            layers_2d = torch.split(table_2d, sum(k_max_l), dim=-1)
-            columns_2d = torch.cat([
-                torch.arange(sum(k_max_l[:l]), sum(k_max_l[: l + 1]))
-                for l in range(l_max + 1)  # noqa: E741
-                if not one_d[l]
-            ] + [torch.zeros(0, dtype=torch.long)])
-            if any(one_d):
-                table_1d = torch.cat(
-                    cubic_coefficients(build_radial_table_1d(base_model, n_z)), dim=-2
-                ).to(dtype)
-                layers_1d = torch.split(
-                    table_1d, sum(k for k, o in zip(k_max_l, one_d) if o), dim=-1
-                )
-            else:
-                layers_1d = [table_2d.new_zeros(1, 4, 1)] * len(layers_2d)
-            one_d_mask = sum(1 << l for l, o in enumerate(one_d) if o)  # noqa: E741
-            self.radial_tables = [
-                RadialTables(
-                    _channel_major(t2[..., columns_2d.to(t2.device)] if len(columns_2d) else t2[..., :1]),
-                    _channel_major(t1),
-                    one_d_mask,
-                )
-                for t2, t1 in zip(layers_2d, layers_1d)
-            ]
+            for g in range(l_max + 1)
+        ]
+        if not self.pair:
+            self._build_shared_tables()
+        elif self.fixed_types:
+            self._build_pair_tables()
 
-        self.groups = []
-        for g in range(l_max + 1):
-            lower = k_max_l[g + 1] if g < l_max else 0
-            padded_l = base_model.padded_l_list[g]
-            self.groups.append(
-                GroupSpec(
-                    d=padded_l + 1,
-                    L=g + 1,
-                    K=k_max_l[g] - lower,
-                    r_offsets=[self.radial_offsets[l] + lower for l in range(g + 1)],  # noqa: E741
-                    padded_l=padded_l,
-                )
-            )
         self.B_keys = sorted(set(base_model.padded_l_list))
         # per CG iterator (invariant layer first), iteration and group
         self.cg_weights = [
@@ -186,6 +137,101 @@ class FastSPACE(torch.nn.Module):
         self.message_scalings = [
             float(mp.message_scaling) for mp in base_model.equivariant_message_passers
         ]
+
+    def _set_radial_offsets(self, offsets: List[int]):
+        """``offsets[l]``: column of the channels of order l in the table it reads,
+        within a layer."""
+        k_max_l = self.base.k_max_l
+        self.radial_offsets = offsets
+        for g, group in enumerate(self.groups):
+            lower = k_max_l[g + 1] if g < self.base.l_max else 0
+            group.r_offsets = [offsets[l] + lower for l in range(g + 1)]  # noqa: E741
+
+    def _pair_table_bytes(self, n_types: int) -> int:
+        channels = len(radial_mlps(self.base)) * sum(self.base.k_max_l)
+        dtype = next(self.base.parameters()).dtype
+        low = torch.float16 if dtype == torch.float32 else dtype
+        per_value = torch.empty(0, dtype=dtype).element_size()
+        per_value += torch.empty(0, dtype=low).element_size()
+        return n_types**2 * (self.n_r - 1) * 2 * channels * per_value
+
+    def _build_pair_tables(self):
+        bm = self.base
+        dtype = next(bm.parameters()).dtype
+        k_max_l = bm.k_max_l
+        # other types map to -1
+        device = bm.precomputer.lengthscales.device
+        self.type_index = torch.full_like(bm.species_to_species_index, -1, device=device)
+        for i, z in enumerate(self.pair_types):
+            self.type_index[z] = i
+        # the quadratic and cubic coefficients, which carry little of the value and
+        # of the derivative, are stored in half precision with float32 models
+        low = torch.float16 if dtype == torch.float32 else dtype
+        c01, c23 = build_pair_radial_table(bm, self.n_r, self.pair_types, dtype, low)
+        self._set_radial_offsets([sum(k_max_l[:l]) for l in range(bm.l_max + 1)])  # noqa: E741
+        self.radial_tables = [
+            RadialTables(_channel_major(t23), _channel_major(t01), 0, pair=True)
+            for t01, t23 in zip(
+                torch.split(c01, sum(k_max_l), dim=-1), torch.split(c23, sum(k_max_l), dim=-1)
+            )
+        ]
+
+    def _build_shared_tables(self):
+        bm = self.base
+        dtype = next(bm.parameters()).dtype
+        k_max_l, l_max = bm.k_max_l, bm.l_max
+        one_d = [n == 1 for n in bm.precomputer.n_max_l]
+        self.pair = False
+        self.type_index = bm.species_to_species_index.to(bm.precomputer.lengthscales.device)
+        self._set_radial_offsets([
+            sum(k for k, o in zip(k_max_l[:l], one_d[:l]) if o == one_d[l])
+            for l in range(l_max + 1)  # noqa: E741
+        ])
+        # channel-major storage: the kernels read each node as one vector per channel
+        table_2d = build_radial_table(bm, self.n_u, self.n_s).to(dtype)
+        layers_2d = torch.split(table_2d, sum(k_max_l), dim=-1)
+        columns_2d = torch.cat([
+            torch.arange(sum(k_max_l[:l]), sum(k_max_l[: l + 1]))
+            for l in range(l_max + 1)  # noqa: E741
+            if not one_d[l]
+        ] + [torch.zeros(0, dtype=torch.long)])
+        if any(one_d):
+            table_1d = torch.cat(
+                cubic_coefficients(build_radial_table_1d(bm, self.n_z)), dim=-2
+            ).to(dtype)
+            layers_1d = torch.split(
+                table_1d, sum(k for k, o in zip(k_max_l, one_d) if o), dim=-1
+            )
+        else:
+            layers_1d = [table_2d.new_zeros(1, 4, 1)] * len(layers_2d)
+        one_d_mask = sum(1 << l for l, o in enumerate(one_d) if o)  # noqa: E741
+        self.radial_tables = [
+            RadialTables(
+                _channel_major(t2[..., columns_2d.to(t2.device)] if len(columns_2d) else t2[..., :1]),
+                _channel_major(t1),
+                one_d_mask,
+            )
+            for t2, t1 in zip(layers_2d, layers_1d)
+        ]
+
+    def _update_types(self, species: torch.Tensor):
+        """With per-pair tables, make sure that they cover the types of ``species``:
+        new types extend tables built for the types met so far, or switch to the shared
+        table when the pair tables would exceed their budget."""
+        missing = sorted(set(torch.unique(species).tolist()) - set(self.pair_types))
+        if not missing:
+            return
+        if self.fixed_types:
+            raise ValueError(
+                f"the fast model has radial tables for the atomic types "
+                f"{self.pair_types} only"
+            )
+        self.pair_types += missing
+        self.graphs.clear()
+        if self._pair_table_bytes(len(self.pair_types)) > self.max_pair_table_bytes:
+            self._build_shared_tables()
+        else:
+            self._build_pair_tables()
 
     def _apply(self, fn, recurse=True):
         self.type_index = fn(self.type_index)
@@ -260,11 +306,7 @@ class FastSPACE(torch.nn.Module):
             k: U.to(device=device, dtype=dtype) for k, U in bm.U_dict.items()
         }
         if self.pair and (not self.cuda_graphs or self._new_graph(batch)):
-            if bool((self.type_index[batch["species"]] < 0).any()):
-                raise ValueError(
-                    f"the fast model has radial tables for the atomic types "
-                    f"{self.pair_types} only"
-                )
+            self._update_types(batch["species"])
         if self.cuda_graphs:
             return self._graphed_outputs(batch)
         index, sh, coords = self.precompute(batch)
@@ -602,19 +644,26 @@ def make_fast(
     compile: bool = False,
     cuda_graphs: bool = False,
     n_z: int = 4096,
-    n_r: int = 2048,
+    n_r: int = 1024,
     atomic_types: Optional[List[int]] = None,
+    max_pair_table_gb: float = 2.0,
 ):
     """Switch a trained SPACE model to the fast inference path, in place.
 
     The parameters are frozen: only gradients with respect to positions (and cell)
-    are needed for forces and stresses. With a fixed cutoff and ``atomic_types``, the
-    radial functions are tabulated per pair of these types (n_r intervals, about 20 MB
-    per pair for 128 channels and 2 layers), for systems with these types only: faster
-    edges for systems with few types. Otherwise one table serves all types.
+    are needed for forces and stresses.
+
+    With a fixed cutoff, the radial functions are tabulated in r on ``n_r - 1``
+    intervals per pair of atomic types (about 12 MB per pair for 128 channels, 2
+    layers and float32): for the pairs of ``atomic_types``, the only types the model
+    then accepts, or by default for the types of the systems met so far, extended as
+    new types appear. When these tables would exceed ``max_pair_table_gb``, and with an
+    adaptive cutoff, a single table in (x, s), ``n_u`` by ``n_s`` (n_u defaults to two
+    nodes per interval of the basis spline), serves all types, at a ~13% cost in speed.
     """
     model.requires_grad_(False)
     model.module = FastSPACE(
-        model.module.module, n_u, n_s, compile, cuda_graphs, n_z, n_r, atomic_types
+        model.module.module, n_u, n_s, compile, cuda_graphs, n_z, n_r, atomic_types,
+        max_pair_table_gb,
     )
     return model
