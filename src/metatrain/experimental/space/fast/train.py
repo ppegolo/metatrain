@@ -13,13 +13,15 @@ without per-edge intermediates, and differentiates to any order.
 """
 
 import copy
+import gc
 import math
-from typing import Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import torch
 import triton
 import triton.language as tl
 from torch.func import jvp
+from torch.utils.checkpoint import checkpoint
 
 from ..modules.adaptive_cutoff import get_adaptive_cutoffs
 from ..modules.tensor_product import couple_features_all, uncouple_features_all
@@ -46,6 +48,101 @@ class EdgeGraph(NamedTuple):
 PIECE = 64
 
 
+def segment_pieces(index: torch.Tensor, n: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    """The order sorting ``index`` (values in [0, n)), and the segments of equal
+    values split into pieces of at most ``PIECE``, as rows of (value, start, end) in
+    the sorted order. Without synchronizing with the device: there are at most
+    len(index) / PIECE + n pieces, and the unused ones are empty, (0, 0, 0)."""
+    order = torch.argsort(index, stable=True)
+    atoms = torch.arange(n + 1, device=index.device, dtype=index.dtype)
+    segments = torch.searchsorted(index[order], atoms)
+    counts = segments[1:] - segments[:-1]
+    n_pieces = (counts + PIECE - 1) // PIECE
+    bound = (len(index) + PIECE - 1) // PIECE + n
+    unused = bound - n_pieces.sum(0, keepdim=True)
+    owner = torch.repeat_interleave(atoms, torch.cat([n_pieces, unused]), output_size=bound)
+    used = owner < n
+    owner = torch.where(used, owner, 0)
+    first = torch.cumsum(n_pieces, 0) - n_pieces
+    start = segments[owner] + (torch.arange(bound, device=index.device) - first[owner]) * PIECE
+    end = torch.minimum(start + PIECE, segments[owner + 1])
+    start, end = torch.where(used, start, 0), torch.where(used, end, 0)
+    return order, torch.stack([owner, start, end], dim=1).to(torch.int32).contiguous()
+
+
+class Segments(NamedTuple):
+    """``index`` with ``segment_pieces``, for gathers ``x[index]`` from n rows."""
+
+    index: torch.Tensor
+    order: torch.Tensor
+    pieces: torch.Tensor
+    n: int
+
+
+def segments(index: torch.Tensor, n: int) -> Segments:
+    index = index.contiguous()
+    return Segments(index, *segment_pieces(index, n), n)
+
+
+@triton.jit
+def _segment_sum_kernel(
+    values_ptr, out_ptr, order_ptr, pieces_ptr, C,
+    BLOCK_E: tl.constexpr, BLOCK_C: tl.constexpr,
+):
+    """out[value] += sum of the rows of ``values`` in a piece of its segment."""
+    piece = tl.program_id(0)
+    row = tl.load(pieces_ptr + 3 * piece).to(tl.int64)
+    start = tl.load(pieces_ptr + 3 * piece + 1)
+    end = tl.load(pieces_ptr + 3 * piece + 2)
+    c = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
+    c_mask = c < C
+    acc = tl.zeros((BLOCK_C,), dtype=out_ptr.dtype.element_ty)
+    for e0 in range(start, end, BLOCK_E):
+        k = e0 + tl.arange(0, BLOCK_E)
+        k_mask = k < end
+        e = tl.load(order_ptr + k, mask=k_mask, other=0).to(tl.int64)
+        v = tl.load(
+            values_ptr + e[:, None] * C + c[None, :],
+            mask=k_mask[:, None] & c_mask[None, :], other=0.0,
+        )
+        acc += tl.sum(v, axis=0)
+    tl.atomic_add(out_ptr + row * C + c, acc, mask=c_mask & (end > start))
+
+
+class Gather(torch.autograd.Function):
+    """``x[index]``, with the backward pass as segment sums; differentiable to any
+    order."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, seg: Segments):
+        ctx.seg = seg
+        return x.index_select(0, seg.index)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return SegmentSum.apply(grad, ctx.seg), None
+
+
+class SegmentSum(torch.autograd.Function):
+    """The sum of the rows of ``values`` with the same ``index``, into n rows."""
+
+    @staticmethod
+    def forward(ctx, values: torch.Tensor, seg: Segments):
+        ctx.seg = seg
+        flat = values.contiguous().reshape(len(values), -1)
+        C = flat.shape[1]
+        out = torch.zeros((seg.n, C), dtype=values.dtype, device=values.device)
+        BLOCK_C = min(triton.next_power_of_2(max(C, 1)), 64)
+        _segment_sum_kernel[(len(seg.pieces), triton.cdiv(C, BLOCK_C))](
+            flat, out, seg.order, seg.pieces, C, BLOCK_E=16, BLOCK_C=BLOCK_C
+        )
+        return out.reshape((seg.n,) + values.shape[1:])
+
+    @staticmethod
+    def backward(ctx, grad):
+        return Gather.apply(grad, ctx.seg), None
+
+
 def edge_graph(
     centers: torch.Tensor, neighbors: torch.Tensor, n_centers: int, n_neighbors: int = -1
 ) -> EdgeGraph:
@@ -54,21 +151,8 @@ def edge_graph(
     n_neighbors = n_centers if n_neighbors < 0 else n_neighbors
     centers, neighbors = centers.contiguous(), neighbors.contiguous()
 
-    def pieces(index, n):
-        order = torch.argsort(index, stable=True)
-        atoms = torch.arange(n + 1, device=index.device, dtype=index.dtype)
-        segments = torch.searchsorted(index[order], atoms)
-        counts = segments[1:] - segments[:-1]
-        n_pieces = (counts + PIECE - 1) // PIECE
-        first = torch.cumsum(n_pieces, 0) - n_pieces
-        total = int(first[-1] + n_pieces[-1]) if n > 0 else 0
-        owner = torch.repeat_interleave(atoms[:-1], n_pieces, output_size=total)
-        start = segments[owner] + (torch.arange(total, device=index.device) - first[owner]) * PIECE
-        end = torch.minimum(start + PIECE, segments[owner + 1])
-        return order, torch.stack([owner, start, end], dim=1).to(torch.int32).contiguous()
-
-    by_center, center_pieces = pieces(centers, n_centers)
-    by_neighbor, neighbor_pieces = pieces(neighbors, n_neighbors)
+    by_center, center_pieces = segment_pieces(centers, n_centers)
+    by_neighbor, neighbor_pieces = segment_pieces(neighbors, n_neighbors)
     return EdgeGraph(
         centers, neighbors, by_center, center_pieces, by_neighbor, neighbor_pieces,
         n_centers, n_neighbors,
@@ -312,7 +396,7 @@ def spherical_harmonics(vectors: torch.Tensor, F: torch.Tensor, l_max: int) -> L
         raise ValueError(f"the training kernels support l_max <= 2, this model has {l_max}")
     x, y, z = (vectors / torch.sqrt((vectors**2).sum(dim=1, keepdim=True))).unbind(1)
     F = F.to(vectors.dtype)
-    sqrt2 = torch.sqrt(torch.tensor(2.0, device=vectors.device, dtype=vectors.dtype))
+    sqrt2 = torch.full((), 2.0, device=vectors.device, dtype=vectors.dtype).sqrt()
     norm = (4.0 * torch.pi) ** 0.5
     out = [(F[0] / sqrt2 * torch.ones_like(x)).unsqueeze(1)]
     if l_max >= 1:
@@ -338,19 +422,42 @@ class TrainingModel(torch.nn.Module):
     strain gradients, with the edge work of message passing in ``FourLinear``, so that
     the loss on the gradients backpropagates through Triton kernels."""
 
-    def __init__(self, module, n_z: int = 4096, nodes_per_knot: int = 4) -> None:
+    def __init__(
+        self,
+        module,
+        n_z: int = 4096,
+        nodes_per_knot: int = 4,
+        cuda_graphs: bool = False,
+    ) -> None:
         super().__init__()
         self.module = module
         self.n_z = n_z
         self.n_x = nodes_per_knot * spline_intervals(module) + 1
         self.z_ranges = z_ranges(module)
         self.grids: Dict[torch.device, List[Tuple[torch.Tensor, torch.Tensor]]] = {}
+        self.cuda_graphs = cuda_graphs
+        self.graph: Optional[Tuple[tuple, Any, List[Tuple[str, int]]]] = None
+        self.n_captures = 0
 
     def forward(
         self, batch: Dict[str, torch.Tensor], outputs_to_take_gradients_of: List[str]
     ) -> Dict[str, Dict[int, torch.Tensor]]:
         if len(outputs_to_take_gradients_of) == 0:
             return self._predictions(batch, batch["positions"], batch["cells"])
+        if (
+            self.cuda_graphs
+            and batch["positions"].is_cuda
+            and self.module.precomputer.num_neighbors_adaptive is None
+        ):
+            return self._graphed(batch, outputs_to_take_gradients_of)
+        return self._with_gradients(batch, outputs_to_take_gradients_of)
+
+    def _with_gradients(
+        self,
+        batch: Dict[str, torch.Tensor],
+        outputs_to_take_gradients_of: List[str],
+        partition: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    ) -> Dict[str, Dict[int, torch.Tensor]]:
         create_graph = torch.is_grad_enabled()
         with torch.enable_grad():
             positions = batch["positions"].detach().requires_grad_(True)
@@ -365,7 +472,9 @@ class TrainingModel(torch.nn.Module):
             atom_strains = strains[batch["structure_centers"]]
             strained_positions = torch.einsum("ij,ijk->ik", positions, atom_strains)
             strained_cells = torch.bmm(batch["cells"], strains)
-            predictions = self._predictions(batch, strained_positions, strained_cells)
+            predictions = self._predictions(
+                batch, strained_positions, strained_cells, partition
+            )
             gradients: Dict[str, Dict[int, torch.Tensor]] = {}
             for name in outputs_to_take_gradients_of:
                 pos_grad, strain_grad = torch.autograd.grad(
@@ -379,19 +488,106 @@ class TrainingModel(torch.nn.Module):
         predictions.update(gradients)
         return predictions
 
+    def _graphed(
+        self, batch: Dict[str, torch.Tensor], names: List[str]
+    ) -> Dict[str, Dict[int, torch.Tensor]]:
+        """``_with_gradients`` replayed from a CUDA graph, for a fixed cutoff. The
+        graph holds the activations of one step, so there is one, captured for the
+        largest sizes met so far: the atoms, the edges at s = 1, the other edges and
+        the structures are padded to these sizes, with isolated dummy atoms and edges
+        between two of them; the edges at s = 1 are found before the replay."""
+        positions, cells, species = batch["positions"], batch["cells"], batch["species"]
+        centers, neighbors = batch["center_indices"], batch["neighbor_indices"]
+        with torch.no_grad():
+            _, _, _, x, s = self._edges(batch, positions, cells)
+            bulk = torch.nonzero((s == 1.0) & (x < X_MAX)).squeeze(1)
+            shell = torch.nonzero((s != 1.0) | (x >= X_MAX)).squeeze(1)
+        n_atoms, n_edges, n_structures = len(positions), len(centers), len(cells)
+        sizes = (n_atoms + 2, len(bulk) + 1, len(shell) + 1, n_structures + 1)
+        if self.graph is not None and (
+            self.graph[0][4] != tuple(names)
+            or any(n > c for n, c in zip(sizes, self.graph[0]))
+        ):
+            capacity = tuple(
+                max(c, _bucket(n)) if self.graph[0][4] == tuple(names) else _bucket(n)
+                for n, c in zip(sizes, self.graph[0])
+            )
+            # the graph is in a reference cycle with its closure
+            self.graph = None
+            gc.collect()
+            torch.cuda.empty_cache()
+            key = capacity + (tuple(names),)
+        elif self.graph is None:
+            key = tuple(_bucket(n) for n in sizes) + (tuple(names),)
+        else:
+            key = self.graph[0]
+        n_pad_atoms = key[0] - n_atoms
+        n_pad_edges = key[1] + key[2] - n_edges
+        n_pad_structures = key[3] - n_structures
+
+        def pad(t, n, fill):
+            return torch.cat([t, t.new_full((n,) + t.shape[1:], fill)])
+
+        dummy_positions = torch.zeros((n_pad_atoms, 3), dtype=positions.dtype, device=positions.device)
+        dummy_positions[:, 0] = 1e4 + 3.0 * torch.arange(n_pad_atoms, device=positions.device)
+        eye = torch.eye(3, dtype=cells.dtype, device=cells.device)
+        args = (
+            torch.cat([positions.detach(), dummy_positions]),
+            torch.cat([cells, eye.expand(n_pad_structures, 3, 3)]),
+            pad(batch["cell_shifts"], n_pad_edges, 0),
+            pad(centers, n_pad_edges, n_atoms),
+            pad(neighbors, n_pad_edges, n_atoms + 1),
+            pad(batch["structure_pairs"], n_pad_edges, n_structures),
+            torch.cat([species, species[:1].expand(n_pad_atoms)]),
+            pad(batch["structure_centers"], n_pad_atoms, n_structures),
+            pad(bulk, key[1] - len(bulk), n_edges),
+            pad(shell, key[2] - len(shell), n_edges),
+        )
+        if self.graph is None:
+            output_keys: List[Tuple[str, int]] = []
+
+            def flat_outputs(positions, cells, shifts, centers, neighbors, structure_pairs,
+                             species, structure_centers, bulk, shell):
+                padded = {
+                    "positions": positions, "cells": cells, "cell_shifts": shifts,
+                    "center_indices": centers, "neighbor_indices": neighbors,
+                    "structure_pairs": structure_pairs, "species": species,
+                    "structure_centers": structure_centers,
+                    "n_atoms": structure_centers.new_zeros(len(cells)),
+                }
+                predictions = self._with_gradients(padded, names, (bulk, shell))
+                output_keys[:] = [(n, l) for n in self.module.last_layers for l in predictions[n]]
+                output_keys.extend((f"{n}__{g}", -1) for n in names for g in ("pos", "str"))
+                return tuple(predictions[n][l] for n, l in output_keys)
+
+            graphed = torch.cuda.make_graphed_callables(
+                _Graphable(self.module, flat_outputs), args, allow_unused_input=True
+            )
+            self.graph = (key, graphed, output_keys)
+            self.n_captures += 1
+        _, graphed, output_keys = self.graph
+        result: Dict[str, Dict[int, torch.Tensor]] = {}
+        for (name, l), tensor in zip(output_keys, graphed(*args)):  # noqa: E741
+            n = n_structures if name.endswith("__str") else n_atoms
+            result.setdefault(name, {})[l] = tensor[:n]
+        return result
+
     def _edges(self, batch, positions, cells):
         """Edge index after the (adaptive) cutoff, spherical harmonics and radial
         basis, as in ``Precomputer``."""
         pc = self.module.precomputer
         centers, neighbors = batch["center_indices"], batch["neighbor_indices"]
         species = batch["species"]
+        n_atoms = len(positions)
+        graph = edge_graph(centers, neighbors, n_atoms)
+        structures = segments(batch["structure_pairs"], len(cells))
         vectors = (
-            positions[neighbors]
-            - positions[centers]
+            Gather.apply(positions, Segments(graph.neighbors, graph.by_neighbor, graph.neighbor_pieces, n_atoms))
+            - Gather.apply(positions, Segments(graph.centers, graph.by_center, graph.center_pieces, n_atoms))
             + torch.einsum(
                 "ab,abc->ac",
                 batch["cell_shifts"].to(cells.dtype),
-                cells[batch["structure_pairs"]],
+                Gather.apply(cells, structures),
             )
         )
         r = torch.sqrt((vectors**2).sum(dim=-1))
@@ -404,6 +600,7 @@ class TrainingModel(torch.nn.Module):
             keep = torch.nonzero(r <= pair_cutoffs).squeeze(1)
             centers, neighbors = centers[keep], neighbors[keep]
             vectors, r, pair_cutoffs = vectors[keep], r[keep], pair_cutoffs[keep]
+            graph = edge_graph(centers, neighbors, n_atoms)
         else:
             pair_cutoffs = pc.r_cut * torch.ones_like(r)
         x = r / (
@@ -416,7 +613,6 @@ class TrainingModel(torch.nn.Module):
         phi = torch.where(inside.unsqueeze(1), phi, 0.0)
         s = _cutoff(r, pair_cutoffs, pc.cutoff_width)
         phi = phi * s.unsqueeze(1)
-        graph = edge_graph(centers, neighbors, len(positions))
         sh = spherical_harmonics(vectors, pc.spherical_harmonics.F, self.module.l_max)
         return graph, sh, list(torch.split(phi, pc.n_max_l, dim=1)), x, s
 
@@ -447,7 +643,13 @@ class TrainingModel(torch.nn.Module):
             self.grids[device] = grids
         return self.grids[device]
 
-    def _radial(self, radial_basis: List[torch.Tensor], x: torch.Tensor, s: torch.Tensor):
+    def _radial(
+        self,
+        radial_basis: List[torch.Tensor],
+        x: torch.Tensor,
+        s: torch.Tensor,
+        partition: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    ):
         """The outputs of the radial MLPs of all layers, [E, k_l] for each layer and
         l: from per-step tables, a cubic in z for the l with a single basis function, a
         cubic in x for the others at s = 1, and from the MLPs for the others at s < 1."""
@@ -458,27 +660,31 @@ class TrainingModel(torch.nn.Module):
         dtype = x.dtype
         E = len(x)
         radial: List[List[torch.Tensor]] = [[] for _ in mlps]
-        bulk = torch.nonzero((s == 1.0) & (x < X_MAX)).squeeze(1)
-        shell = torch.nonzero((s != 1.0) | (x >= X_MAX)).squeeze(1)
+        if partition is None:
+            bulk = torch.nonzero((s == 1.0) & (x < X_MAX)).squeeze(1)
+            shell = torch.nonzero((s != 1.0) | (x >= X_MAX)).squeeze(1)
+        else:
+            bulk, shell = partition
+        bulk_rows, shell_rows = segments(bulk, E), segments(shell, E)
         for l, ((u, du), n) in enumerate(zip(self._grids(x.device), bm.precomputer.n_max_l)):  # noqa: E741
-            values, derivatives = zip(
-                *[_mlp_tangent(mlp.radial_mlps[str(l)], u, du) for mlp in mlps]
-            )
-            table = _cubic_coefficients(torch.cat(values, 1), torch.cat(derivatives, 1))
-            table = table.to(dtype)
+            # recomputed in the backward pass, which keeps only the grid
+            table = checkpoint(
+                _radial_table, [mlp.radial_mlps[str(l)] for mlp in mlps], u, du,
+                use_reentrant=False,
+            ).to(dtype)
             if n == 1:
                 lo, hi = self.z_ranges[l]
                 q = (radial_basis[l][:, 0] - lo) * ((self.n_z - 1) / (hi - lo))
                 out = _evaluate_table(table, q)
             else:
-                q = x[bulk] * ((self.n_x - 1) / X_MAX)
+                q = Gather.apply(x, bulk_rows) * ((self.n_x - 1) / X_MAX)
                 from_table = _evaluate_table(table, q)
             for k, mlp in enumerate(mlps):
                 width = table.shape[-1] // len(mlps)
                 if n == 1:
                     radial[k].append(out[:, k * width : (k + 1) * width])
                     continue
-                exact = mlp.radial_mlps[str(l)](radial_basis[l][shell])
+                exact = mlp.radial_mlps[str(l)](Gather.apply(radial_basis[l], shell_rows))
                 radial[k].append(
                     torch.zeros((E, width), dtype=dtype, device=x.device)
                     .index_copy(0, bulk, from_table[:, k * width : (k + 1) * width])
@@ -486,7 +692,9 @@ class TrainingModel(torch.nn.Module):
                 )
         return radial
 
-    def _predictions(self, batch, positions, cells) -> Dict[str, Dict[int, torch.Tensor]]:
+    def _predictions(
+        self, batch, positions, cells, partition=None
+    ) -> Dict[str, Dict[int, torch.Tensor]]:
         bm = self.module
         device, dtype = positions.device, positions.dtype
         if bm.U_dict[0].device != device or bm.U_dict[0].dtype != dtype:
@@ -494,7 +702,7 @@ class TrainingModel(torch.nn.Module):
         U_dict = bm.U_dict
         n_atoms = len(positions)
         graph, sh, radial_basis, x, s = self._edges(batch, positions, cells)
-        radial_layers = self._radial(radial_basis, x, s)
+        radial_layers = self._radial(radial_basis, x, s, partition)
         E = len(graph.centers)
         sh = [s * bm.initial_scaling for s in sh]
 
@@ -556,6 +764,24 @@ class TrainingModel(torch.nn.Module):
         return _readout(bm, features)
 
 
+class _Graphable(torch.nn.Module):
+    """``function`` as a module with the parameters of ``module``, which
+    ``make_graphed_callables`` differentiates with respect to."""
+
+    def __init__(self, module, function) -> None:
+        super().__init__()
+        self.module = module
+        self.function = function
+
+    def forward(self, *args):
+        return self.function(*args)
+
+
+def _bucket(n: int) -> int:
+    """n rounded up to a size bucket, 2^(1/4) apart and multiples of 64."""
+    return 64 * math.ceil(2 ** (math.ceil(4 * math.log2(n)) / 4) / 64)
+
+
 def _mlp_tangent(sequential, h: torch.Tensor, dh: torch.Tensor):
     """A radial MLP and its derivative along the tangent ``dh`` of its input, in the
     dtype of ``h``."""
@@ -567,6 +793,13 @@ def _mlp_tangent(sequential, h: torch.Tensor, dh: torch.Tensor):
             w = layer.linear_layer.weight.to(h.dtype) * layer.n_feat_in ** (-0.5)
             h, dh = h @ w.T, dh @ w.T
     return h, dh
+
+
+def _radial_table(sequentials, u: torch.Tensor, du: torch.Tensor) -> torch.Tensor:
+    """Cubic coefficients of the radial MLPs ``sequentials`` on a grid of inputs ``u``
+    with derivatives along the grid ``du``, the channels of all MLPs concatenated."""
+    values, derivatives = zip(*[_mlp_tangent(seq, u, du) for seq in sequentials])
+    return _cubic_coefficients(torch.cat(values, 1), torch.cat(derivatives, 1))
 
 
 def _cubic_coefficients(f: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
