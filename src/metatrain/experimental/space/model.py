@@ -355,23 +355,7 @@ class SPACE(ModelInterface[ModelHypers]):
                 if gradient_name == "positions":
                     samples = Labels(
                         names=["sample", "atom"],
-                        values=torch.stack(
-                            [
-                                torch.concatenate(
-                                    [
-                                        torch.tensor([i] * len(system), device=device)
-                                        for i, system in enumerate(systems)
-                                    ]
-                                ),
-                                torch.concatenate(
-                                    [
-                                        torch.arange(len(system), device=device)
-                                        for system in systems
-                                    ]
-                                ),
-                            ],
-                            dim=1,
-                        ),
+                        values=samples_values,
                         assume_unique=True,
                     )
                     components = [
