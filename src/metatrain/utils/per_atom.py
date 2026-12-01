@@ -26,7 +26,7 @@ def average_by_num_atoms(
     """
     averaged_tensor_map_dict = {}
     device = systems[0].device
-    num_atoms = torch.tensor([len(s) for s in systems], device=device)
+    num_atoms = torch.tensor([len(s) for s in systems]).to(device, non_blocking=True)
     for key in tensor_map_dict.keys():
         if key in per_structure_keys:
             averaged_tensor_map_dict[key] = tensor_map_dict[key]
