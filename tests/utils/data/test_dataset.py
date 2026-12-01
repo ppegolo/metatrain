@@ -1,11 +1,13 @@
 from pathlib import Path
 from typing import Literal
 
+import metatensor.torch as mts
 import numpy as np
 import pytest
 import torch
+from ase.build import bulk, molecule
 from metatensor.torch import Labels, TensorBlock, TensorMap
-from metatomic.torch import System
+from metatomic.torch import NeighborListOptions, System, systems_to_torch
 from omegaconf import OmegaConf
 
 from metatrain.utils.data import (
@@ -25,6 +27,7 @@ from metatrain.utils.data import (
 )
 from metatrain.utils.data.dataset import MemmapDataset
 from metatrain.utils.data.writers import MemmapWriter
+from metatrain.utils.neighbor_lists import get_system_with_neighbor_lists
 
 
 RESOURCES_PATH = Path(__file__).parents[2] / "resources"
@@ -662,6 +665,56 @@ def test_collate_fn():
     assert len(batch[0]) == 3
     assert isinstance(batch[1], dict)
     assert isinstance(batch[2], dict)
+
+
+def test_collate_fn_systems():
+    """Systems come out of the collate function and ``unpack_batch`` unchanged,
+    with their neighbor lists and data."""
+    options = [
+        NeighborListOptions(cutoff=4.0, full_list=True, strict=True),
+        NeighborListOptions(cutoff=2.0, full_list=False, strict=False),
+    ]
+    systems = []
+    # the last system has no pair within either cutoff
+    for i, atoms in enumerate([bulk("Si", cubic=True), molecule("H2O"), bulk("Cu")]):
+        system = systems_to_torch(atoms, dtype=torch.float64)
+        system = get_system_with_neighbor_lists(system, options)
+        system.add_data(
+            "charge",
+            TensorMap(
+                keys=Labels.single(),
+                blocks=[
+                    TensorBlock(
+                        values=torch.tensor([[float(i)]], dtype=torch.float64),
+                        samples=Labels(["system"], torch.tensor([[0]])),
+                        components=[],
+                        properties=Labels.single(),
+                    )
+                ],
+            ),
+        )
+        systems.append(system)
+    assert len(systems[-1].get_neighbor_list(options[1]).samples) == 0
+
+    dataset = Dataset.from_dict({"system": systems})
+    batch = CollateFn([])([dataset[i] for i in range(len(dataset))])
+    unpacked, _, _ = unpack_batch(batch)
+
+    for system, unpacked_system in zip(systems, unpacked, strict=True):
+        assert torch.equal(unpacked_system.types, system.types)
+        assert torch.equal(unpacked_system.positions, system.positions)
+        assert torch.equal(unpacked_system.cell, system.cell)
+        assert torch.equal(unpacked_system.pbc, system.pbc)
+        assert unpacked_system.known_neighbor_lists() == system.known_neighbor_lists()
+        for nl_options in options:
+            neighbors = system.get_neighbor_list(nl_options)
+            unpacked_neighbors = unpacked_system.get_neighbor_list(nl_options)
+            assert torch.equal(unpacked_neighbors.values, neighbors.values)
+            assert unpacked_neighbors.samples == neighbors.samples
+            assert unpacked_neighbors.components == neighbors.components
+            assert unpacked_neighbors.properties == neighbors.properties
+        assert unpacked_system.known_data() == ["charge"]
+        assert mts.equal(unpacked_system.get_data("charge"), system.get_data("charge"))
 
 
 def test_get_stats(layout_scalar):

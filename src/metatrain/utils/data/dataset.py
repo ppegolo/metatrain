@@ -30,7 +30,6 @@ from metatensor.torch import (
     TensorMap,
     load_buffer,
     make_contiguous,
-    make_contiguous_block,
     save_buffer,
 )
 from metatomic.torch import (
@@ -38,9 +37,7 @@ from metatomic.torch import (
     ModelOutput,
     System,
     load_system,
-    load_system_buffer,
 )
-from metatomic.torch import save_buffer as save_system_buffer
 from omegaconf import DictConfig
 from torch.utils.data import Dataset as TorchDataset
 from torch.utils.data import Subset
@@ -424,12 +421,14 @@ class CollateFn:
     def __call__(
         self,
         batch: List[Dict[str, Any]],
-    ) -> Tuple[torch.Tensor, List[int], List[str], List[int], List[str], List[int]]:
+    ) -> Tuple[
+        Dict[str, Any], torch.Tensor, List[str], List[int], List[str], List[int]
+    ]:
         """
         :param batch: A batch
         :return: A tuple containing:
-            - a single tensor containing all systems, targets and extra data
-            - a list with the sizes of each system buffer
+            - the systems, packed by :py:func:`_pack_systems`
+            - a single tensor containing all targets and extra data
             - a list with the names of each target
             - a list with the sizes of each target buffer
             - a list with the names of each extra data
@@ -458,9 +457,6 @@ class CollateFn:
         target_names = list(targets.keys())
         extra_names = list(extra.keys())
 
-        system_buffers = [
-            save_system_buffer(_make_system_contiguous(s)) for s in systems
-        ]
         target_buffers = [
             save_buffer(make_contiguous(targets[name])) for name in target_names
         ]
@@ -468,13 +464,104 @@ class CollateFn:
             save_buffer(make_contiguous(extra[name])) for name in extra_names
         ]
 
-        system_sizes = [len(b) for b in system_buffers]
         target_sizes = [len(b) for b in target_buffers]
         extra_sizes = [len(b) for b in extra_buffers]
 
-        blob = torch.concatenate(system_buffers + target_buffers + extra_buffers)
+        buffers = target_buffers + extra_buffers
+        blob = torch.cat(buffers) if buffers else torch.empty(0, dtype=torch.uint8)
 
-        return blob, system_sizes, target_names, target_sizes, extra_names, extra_sizes
+        return (
+            _pack_systems(systems),
+            blob,
+            target_names,
+            target_sizes,
+            extra_names,
+            extra_sizes,
+        )
+
+
+_NEIGHBOR_LIST_SAMPLE_NAMES = [
+    "first_atom",
+    "second_atom",
+    "cell_shift_a",
+    "cell_shift_b",
+    "cell_shift_c",
+]
+
+
+def _pack_systems(systems: List[System]) -> Dict[str, Any]:
+    """
+    The data of ``systems`` as a few concatenated tensors, which are cheaper to send
+    between processes and to unpack than one serialized buffer per system.
+
+    :param systems: Systems with the same neighbor lists.
+    :return: The packed systems, to be unpacked by :py:func:`_unpack_systems`.
+    """
+    neighbors = []
+    for options in systems[0].known_neighbor_lists():
+        blocks = [system.get_neighbor_list(options) for system in systems]
+        neighbors.append(
+            (
+                options,
+                torch.cat([block.samples.values for block in blocks]),
+                torch.cat([block.values for block in blocks]),
+                [len(block.samples) for block in blocks],
+            )
+        )
+    return {
+        "types": torch.cat([system.types for system in systems]),
+        "positions": torch.cat([system.positions for system in systems]),
+        "cell": torch.stack([system.cell for system in systems]),
+        "pbc": torch.stack([system.pbc for system in systems]),
+        "n_atoms": [len(system) for system in systems],
+        "neighbors": neighbors,
+        "data": [
+            {
+                key: save_buffer(make_contiguous(system.get_data(key)))
+                for key in system.known_data()
+            }
+            for system in systems
+        ],
+    }
+
+
+def _unpack_systems(packed: Dict[str, Any]) -> List[System]:
+    """
+    The systems packed by :py:func:`_pack_systems`.
+
+    :param packed: The packed systems.
+    :return: The systems.
+    """
+    n_atoms = packed["n_atoms"]
+    systems = [
+        System(types=types, positions=positions, cell=cell, pbc=pbc)
+        for types, positions, cell, pbc in zip(
+            packed["types"].split(n_atoms),
+            packed["positions"].split(n_atoms),
+            packed["cell"],
+            packed["pbc"],
+            strict=True,
+        )
+    ]
+    xyz = Labels("xyz", torch.arange(3).reshape(-1, 1))
+    distance = Labels("distance", torch.zeros((1, 1), dtype=torch.int32))
+    for options, samples, distances, n_pairs in packed["neighbors"]:
+        for system, system_samples, system_distances in zip(
+            systems, samples.split(n_pairs), distances.split(n_pairs), strict=True
+        ):
+            block = TensorBlock(
+                values=system_distances,
+                samples=Labels(
+                    _NEIGHBOR_LIST_SAMPLE_NAMES, system_samples, assume_unique=True
+                ),
+                components=[xyz],
+                properties=distance,
+            )
+            system.add_neighbor_list(options, block)
+    for system, data in zip(systems, packed["data"], strict=True):
+        for key, buffer in data.items():
+            system.add_data(key, load_buffer(buffer))
+    return systems
 
 
 def unpack_batch(
@@ -486,28 +573,21 @@ def unpack_batch(
     :param batch: The batch to unpack.
     :return: A tuple with the unpacked batch
     """
-    blob, system_sizes, target_names, target_sizes, extra_names, extra_sizes = batch
+    packed_systems, blob, target_names, target_sizes, extra_names, extra_sizes = batch
 
-    all_buffers = torch.split(blob, system_sizes + target_sizes + extra_sizes)
-    systems = all_buffers[: len(system_sizes)]
+    all_buffers = torch.split(blob, target_sizes + extra_sizes)
     targets = {
         name: buf
         for name, buf in zip(
-            target_names,
-            all_buffers[len(system_sizes) : len(system_sizes) + len(target_names)],
-            strict=True,
+            target_names, all_buffers[: len(target_names)], strict=True
         )
     }
     extra_data = {
         name: buf
-        for name, buf in zip(
-            extra_names,
-            all_buffers[len(system_sizes) + len(target_names) :],
-            strict=True,
-        )
+        for name, buf in zip(extra_names, all_buffers[len(target_names) :], strict=True)
     }
 
-    systems = list(load_system_buffer(s) for s in systems)
+    systems = _unpack_systems(packed_systems)
     targets = {key: load_buffer(t) for key, t in targets.items()}
     extra_data = {key: load_buffer(t) for key, t in extra_data.items()}
     return systems, targets, extra_data
@@ -1235,31 +1315,6 @@ def validate_num_workers(num_workers: int) -> None:
             "start method, which is only available on Linux. On this "
             "platform, num_workers must be set to 0."
         )
-
-
-def _make_system_contiguous(system: System) -> System:
-    """
-    Return a copy of a ``System`` object with contiguous arrays.
-
-    :param system: The system to make contiguous.
-    :return: A copy of the system with contiguous arrays.
-    """
-    new_system = System(
-        positions=system.positions.contiguous(),
-        types=system.types.contiguous(),
-        cell=system.cell.contiguous(),
-        pbc=system.pbc.contiguous(),
-    )
-    for nl_options in system.known_neighbor_lists():
-        nl = system.get_neighbor_list(nl_options)
-        new_system.add_neighbor_list(
-            nl_options,
-            make_contiguous_block(nl),
-        )
-    for key in system.known_data():
-        data = system.get_data(key)
-        new_system.add_data(key, make_contiguous(data))
-    return new_system
 
 
 def memmap_file_name(key: str) -> str:
