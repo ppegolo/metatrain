@@ -31,12 +31,14 @@ def batch_to(
     # non-blocking transfers can cause bugs in other cases
     non_blocking = (device.type == "cuda") if (device is not None) else False
 
+    # the data is converted on the device: a copy from pageable host memory that
+    # also converts the dtype waits for all the work queued on the device
     systems = [
-        system.to(dtype=dtype, device=device, non_blocking=non_blocking)
+        system.to(device=device, non_blocking=non_blocking).to(dtype=dtype)
         for system in systems
     ]
     targets = {
-        key: value.to(dtype=dtype, device=device, non_blocking=non_blocking)
+        key: value.to(device=device, non_blocking=non_blocking).to(dtype=dtype)
         for key, value in targets.items()
     }
     if extra_data is not None:
@@ -47,7 +49,7 @@ def batch_to(
             else:
                 new_dtypes.append(dtype)
         extra_data = {
-            key: value.to(dtype=_dtype, device=device, non_blocking=non_blocking)
+            key: value.to(device=device, non_blocking=non_blocking).to(dtype=_dtype)
             for (key, value), _dtype in zip(extra_data.items(), new_dtypes, strict=True)
         }
 
