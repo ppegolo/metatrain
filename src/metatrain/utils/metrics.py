@@ -81,6 +81,34 @@ def _all_reduce_information(
         information[key] = (value_tensor.item(), n_elems_tensor.item())
 
 
+def _masked_error_sum(
+    prediction: torch.Tensor, target: torch.Tensor, mask: torch.Tensor, power: int
+) -> torch.Tensor:
+    """Sum of ``|prediction - target| ** power`` where ``mask``, as a tensor on the
+    device of the inputs, without the synchronization of boolean indexing.
+
+    :param prediction: The predicted values.
+    :param target: The target values.
+    :param mask: Boolean mask of the elements to include.
+    :param power: 1 or 2.
+    :return: The sum, as a 0-dimensional tensor.
+    """
+    error = torch.where(mask, prediction.detach() - target, 0.0)
+    return (error**2).sum() if power == 2 else error.abs().sum()
+
+
+def _to_numbers(
+    information: Dict[str, Tuple[Any, Any]],
+) -> Dict[str, Tuple[float, int]]:
+    """The accumulated sums and numbers of elements, which ``update`` keeps as tensors
+    on the device, as Python numbers.
+
+    :param information: The ``information`` of an accumulator.
+    :return: The same, with Python numbers.
+    """
+    return {key: (float(value), int(n)) for key, (value, n) in information.items()}
+
+
 class RMSEAccumulator:
     """Accumulates the RMSE between predictions and targets for an arbitrary
     number of keys, each corresponding to one target.
@@ -143,34 +171,14 @@ class RMSEAccumulator:
                 if mask is None:
                     # Get a mask that ignores NaN values in the target
                     mask_as_tensor = ~torch.isnan(target_block.values)
-                    rmse_value = (
-                        (
-                            (
-                                prediction_block.values[mask_as_tensor]
-                                - target_block.values[mask_as_tensor]
-                            )
-                            ** 2
-                        )
-                        .sum()
-                        .item()
-                    )
+                    rmse_value = _masked_error_sum(prediction_block.values, target_block.values, mask_as_tensor, 2)
                 else:
                     mask_as_tensor = mask.block(block_key).values
-                    rmse_value = (
-                        (
-                            (
-                                prediction_block.values[mask_as_tensor]
-                                - target_block.values[mask_as_tensor]
-                            )
-                            ** 2
-                        )
-                        .sum()
-                        .item()
-                    )
+                    rmse_value = _masked_error_sum(prediction_block.values, target_block.values, mask_as_tensor, 2)
 
                 self.information[key_to_write] = (
                     self.information[key_to_write][0] + rmse_value,
-                    self.information[key_to_write][1] + mask_as_tensor.sum().item(),
+                    self.information[key_to_write][1] + mask_as_tensor.sum(),
                 )
 
                 for gradient_name, target_gradient in target_block.gradients():
@@ -186,37 +194,17 @@ class RMSEAccumulator:
                     if mask is None:
                         # Get a mask that ignores NaN values in the target
                         mask_as_tensor = ~torch.isnan(target_gradient.values)
-                        gradient_rmse_value = (
-                            (
-                                (
-                                    prediction_gradient.values[mask_as_tensor]
-                                    - target_gradient.values[mask_as_tensor]
-                                )
-                                ** 2
-                            )
-                            .sum()
-                            .item()
-                        )
+                        gradient_rmse_value = _masked_error_sum(prediction_gradient.values, target_gradient.values, mask_as_tensor, 2)
                     else:
                         mask_as_tensor = (
                             mask.block(block_key).gradient(gradient_name).values
                         )
-                        gradient_rmse_value = (
-                            (
-                                (
-                                    prediction_gradient.values[mask_as_tensor]
-                                    - target_gradient.values[mask_as_tensor]
-                                )
-                                ** 2
-                            )
-                            .sum()
-                            .item()
-                        )
+                        gradient_rmse_value = _masked_error_sum(prediction_gradient.values, target_gradient.values, mask_as_tensor, 2)
                     self.information[f"{key_to_write}_{gradient_name}_gradients"] = (
                         self.information[f"{key_to_write}_{gradient_name}_gradients"][0]
                         + gradient_rmse_value,
                         self.information[f"{key_to_write}_{gradient_name}_gradients"][1]
-                        + mask_as_tensor.sum().item(),
+                        + mask_as_tensor.sum(),
                     )
 
     def finalize(
@@ -241,6 +229,7 @@ class RMSEAccumulator:
         :return: The RMSE for each key.
         """
 
+        self.information = _to_numbers(self.information)
         if is_distributed:
             _all_reduce_information(self.information, device)
 
@@ -320,30 +309,14 @@ class MAEAccumulator:
                 if mask is None:
                     # Get a mask that ignores NaN values in the target
                     mask_as_tensor = ~torch.isnan(target_block.values)
-                    mae_value = (
-                        (
-                            prediction_block.values[mask_as_tensor]
-                            - target_block.values[mask_as_tensor]
-                        )
-                        .abs()
-                        .sum()
-                        .item()
-                    )
+                    mae_value = _masked_error_sum(prediction_block.values, target_block.values, mask_as_tensor, 1)
                 else:
                     mask_as_tensor = mask.block(block_key).values
-                    mae_value = (
-                        (
-                            prediction_block.values[mask_as_tensor]
-                            - target_block.values[mask_as_tensor]
-                        )
-                        .abs()
-                        .sum()
-                        .item()
-                    )
+                    mae_value = _masked_error_sum(prediction_block.values, target_block.values, mask_as_tensor, 1)
 
                 self.information[key_to_write] = (
                     self.information[key_to_write][0] + mae_value,
-                    self.information[key_to_write][1] + mask_as_tensor.sum().item(),
+                    self.information[key_to_write][1] + mask_as_tensor.sum(),
                 )
 
                 for gradient_name, target_gradient in target_block.gradients():
@@ -359,34 +332,18 @@ class MAEAccumulator:
                     if mask is None:
                         # Get a mask that ignores NaN values in the target
                         mask_as_tensor = ~torch.isnan(target_gradient.values)
-                        gradient_mae_value = (
-                            (
-                                prediction_gradient.values[mask_as_tensor]
-                                - target_gradient.values[mask_as_tensor]
-                            )
-                            .abs()
-                            .sum()
-                            .item()
-                        )
+                        gradient_mae_value = _masked_error_sum(prediction_gradient.values, target_gradient.values, mask_as_tensor, 1)
                     else:
                         mask_as_tensor = (
                             mask.block(block_key).gradient(gradient_name).values
                         )
-                        gradient_mae_value = (
-                            (
-                                prediction_gradient.values[mask_as_tensor]
-                                - target_gradient.values[mask_as_tensor]
-                            )
-                            .abs()
-                            .sum()
-                            .item()
-                        )
+                        gradient_mae_value = _masked_error_sum(prediction_gradient.values, target_gradient.values, mask_as_tensor, 1)
 
                     self.information[f"{key_to_write}_{gradient_name}_gradients"] = (
                         self.information[f"{key_to_write}_{gradient_name}_gradients"][0]
                         + gradient_mae_value,
                         self.information[f"{key_to_write}_{gradient_name}_gradients"][1]
-                        + mask_as_tensor.sum().item(),
+                        + mask_as_tensor.sum(),
                     )
 
     def finalize(
@@ -411,6 +368,7 @@ class MAEAccumulator:
         :return: The MAE for each key.
         """
 
+        self.information = _to_numbers(self.information)
         if is_distributed:
             _all_reduce_information(self.information, device)
 

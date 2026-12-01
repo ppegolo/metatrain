@@ -361,7 +361,7 @@ class SPACE(ModelInterface[ModelHypers]):
                     components = [
                         Labels(
                             names=["xyz"],
-                            values=torch.tensor([[0], [1], [2]], device=device),
+                            values=torch.arange(3, device=device).unsqueeze(-1),
                         )
                     ]
                     gradient_tensor = predictions[f"{output_name}__pos"][-1]
@@ -374,11 +374,11 @@ class SPACE(ModelInterface[ModelHypers]):
                     components = [
                         Labels(
                             names=["xyz_1"],
-                            values=torch.tensor([[0], [1], [2]], device=device),
+                            values=torch.arange(3, device=device).unsqueeze(-1),
                         ),
                         Labels(
                             names=["xyz_2"],
-                            values=torch.tensor([[0], [1], [2]], device=device),
+                            values=torch.arange(3, device=device).unsqueeze(-1),
                         ),
                     ]
                     gradient_tensor = predictions[f"{output_name}__str"][-1]
@@ -392,7 +392,7 @@ class SPACE(ModelInterface[ModelHypers]):
                         values=gradient_tensor.unsqueeze(-1),
                         samples=samples.to(gradient_tensor.device),
                         components=components,
-                        properties=Labels("energy", torch.tensor([[0]], device=device)),
+                        properties=Labels("energy", torch.zeros((1, 1), dtype=torch.long, device=device)),
                     ),
                 )
             return_dict[output_name] = TensorMap(
@@ -685,7 +685,7 @@ def _to_cartesian_rank_2(tensor_map: TensorMap, W: torch.Tensor) -> TensorMap:
     samples = tensor_map.block(0).samples
     keys = Labels(
         names=["_"],
-        values=torch.tensor([[0]], device=device),
+        values=torch.zeros((1, 1), dtype=torch.long, device=device),
     )
     block = TensorBlock(
         values=cart,
@@ -738,7 +738,9 @@ def _features_to_cartesian_rank_2(tensor_map: TensorMap, W: torch.Tensor) -> Ten
         ),
     )
     return TensorMap(
-        keys=Labels(names=["_"], values=torch.tensor([[0]], device=device)),
+        keys=Labels(
+            names=["_"], values=torch.zeros((1, 1), dtype=torch.long, device=device)
+        ),
         blocks=[block],
     )
 

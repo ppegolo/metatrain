@@ -473,6 +473,10 @@ class Trainer(TrainerInterface[TrainerHypers, ModelHypers]):
             ema_model.requires_grad_(False)
             if self.ema_state_dict is not None:
                 ema_model.load_state_dict(self.ema_state_dict)
+            # the EMA update of ``ema_model.update_parameters`` without its device
+            # synchronization (the check of ``n_averaged``), counting on the host
+            ema_updates = int(ema_model.n_averaged)
+            ema_parameters = list(ema_model.module.parameters())
 
         logging.info("Setting up data loaders")
         if is_distributed:
@@ -549,6 +553,7 @@ class Trainer(TrainerInterface[TrainerHypers, ModelHypers]):
             max_atoms_per_batch=max_atoms,
             min_atoms_per_batch=self.hypers["min_atoms_per_batch"],
             num_workers=num_workers,
+            persistent_workers=self.hypers["fast_training"],
         )
         train_dataloader = CombinedDataLoader(train_dataloaders, shuffle=True)
 
@@ -560,6 +565,7 @@ class Trainer(TrainerInterface[TrainerHypers, ModelHypers]):
             batch_size=self.hypers["batch_size"],
             max_atoms_per_batch=max_atoms,
             num_workers=num_workers,
+            persistent_workers=self.hypers["fast_training"],
         )
         val_dataloader = CombinedDataLoader(val_dataloaders, shuffle=False)
 
@@ -656,12 +662,15 @@ class Trainer(TrainerInterface[TrainerHypers, ModelHypers]):
                 val_mae_calculator = MAEAccumulator(self.hypers["log_separate_blocks"])
 
             train_loss = 0.0
-            for batch in train_dataloader:
+            # each batch is unpacked on the CPU while the GPU runs the previous step
+            train_batches = iter(train_dataloader)
+            batch = next(train_batches, None)
+            unpacked = unpack_batch(batch) if batch is not None else None
+            while unpacked is not None:
                 optimizer.zero_grad()
 
-                systems, targets, extra_data = unpack_batch(batch)
                 systems, targets, extra_data = batch_to(
-                    systems, targets, extra_data, dtype=dtype, device=device
+                    *unpacked, dtype=dtype, device=device
                 )
 
                 predictions = model(
@@ -689,20 +698,23 @@ class Trainer(TrainerInterface[TrainerHypers, ModelHypers]):
 
                 train_loss_batch = loss_fn(predictions, targets, extra_data)
 
-                if is_distributed:
-                    # make sure all parameters contribute to the gradient calculation
-                    # to make sure all parameters have a gradient
-                    for param in model.parameters():
-                        train_loss_batch += 0.0 * param.sum()
-
                 train_loss_batch.backward()
 
                 # In distributed training, manually average gradients across processes
-                # instead of using DDP to avoid gradient bucketing breaking the graph
+                # instead of using DDP to avoid gradient bucketing breaking the graph:
+                # all of them (zero for the parameters without a gradient), in one
+                # all-reduce
                 if is_distributed:
                     for param in model.parameters():
-                        torch.distributed.all_reduce(param.grad)
-                        param.grad /= world_size
+                        if param.grad is None:
+                            param.grad = torch.zeros_like(param)
+                    grads = [param.grad for param in model.parameters()]
+                    flat = torch._utils._flatten_dense_tensors(grads)
+                    torch.distributed.all_reduce(flat)
+                    flat /= world_size
+                    torch._foreach_copy_(
+                        grads, torch._utils._unflatten_dense_tensors(flat, grads)
+                    )
 
                 if self.hypers["gradient_clipping"] is not None:
                     torch.nn.utils.clip_grad_norm_(
@@ -713,12 +725,24 @@ class Trainer(TrainerInterface[TrainerHypers, ModelHypers]):
 
                 if self.hypers["ema_decay"] is not None:
                     with torch.no_grad():
-                        ema_model.update_parameters(space)
+                        parameters = [p.detach() for p in space.parameters()]
+                        if ema_updates == 0:
+                            torch._foreach_copy_(ema_parameters, parameters)
+                        else:
+                            torch._foreach_lerp_(
+                                ema_parameters, parameters, 1.0 - self.hypers["ema_decay"]
+                            )
+                        ema_updates += 1
+                        ema_model.n_averaged.fill_(ema_updates)
+
+                batch = next(train_batches, None)
+                unpacked = unpack_batch(batch) if batch is not None else None
 
                 if is_distributed:
                     # sum the loss over all processes
                     torch.distributed.all_reduce(train_loss_batch)
-                train_loss += train_loss_batch.item()
+                # summed on the device, without a synchronization at every step
+                train_loss += train_loss_batch.detach()
 
                 # Reapply scales and accumulate quantities for computing train metrics,
                 # but only if this is an epoch to log
@@ -776,6 +800,8 @@ class Trainer(TrainerInterface[TrainerHypers, ModelHypers]):
                         )
                     )
 
+            train_loss = float(train_loss)
+
             if self.hypers["ema_decay"] is not None:
                 # swap in the EMA model parameters for evaluation
                 model_state_dict = copy.deepcopy(model.state_dict())
@@ -819,7 +845,7 @@ class Trainer(TrainerInterface[TrainerHypers, ModelHypers]):
                     if is_distributed:
                         # sum the loss over all processes
                         torch.distributed.all_reduce(val_loss_batch)
-                    val_loss += val_loss_batch.item()
+                    val_loss += val_loss_batch.detach()
 
                     # Reapply scales and accumulate quantities for computing val
                     # metrics. This is done for every epoch as validation metrics are
@@ -881,7 +907,7 @@ class Trainer(TrainerInterface[TrainerHypers, ModelHypers]):
                         "loss": train_loss,
                         **finalized_train_info,
                     }
-                finalized_val_info = {"loss": val_loss, **finalized_val_info}
+                finalized_val_info = {"loss": float(val_loss), **finalized_val_info}
 
             if epoch == start_epoch:
                 metric_logger = MetricLogger(
