@@ -183,6 +183,7 @@ class SPACE(ModelInterface[ModelHypers]):
         samples = metatensor.torch.Labels(
             names=["system", "atom"],
             values=samples_values,
+            assume_unique=True,
         )
 
         outputs_with_gradients: List[str] = []
@@ -210,6 +211,7 @@ class SPACE(ModelInterface[ModelHypers]):
                             values=torch.arange(
                                 features_tensor.shape[-1], device=device
                             ).unsqueeze(-1),
+                            assume_unique=True,
                         ),
                     )
                 ],
@@ -260,6 +262,7 @@ class SPACE(ModelInterface[ModelHypers]):
                             values=torch.arange(t.shape[-1], device=device).unsqueeze(
                                 -1
                             ),
+                            assume_unique=True,
                         ),
                     )
                 )
@@ -362,6 +365,7 @@ class SPACE(ModelInterface[ModelHypers]):
                         Labels(
                             names=["xyz"],
                             values=torch.arange(3, device=device).unsqueeze(-1),
+                            assume_unique=True,
                         )
                     ]
                     gradient_tensor = predictions[f"{output_name}__pos"][-1]
@@ -375,10 +379,12 @@ class SPACE(ModelInterface[ModelHypers]):
                         Labels(
                             names=["xyz_1"],
                             values=torch.arange(3, device=device).unsqueeze(-1),
+                            assume_unique=True,
                         ),
                         Labels(
                             names=["xyz_2"],
                             values=torch.arange(3, device=device).unsqueeze(-1),
+                            assume_unique=True,
                         ),
                     ]
                     gradient_tensor = predictions[f"{output_name}__str"][-1]
@@ -392,7 +398,11 @@ class SPACE(ModelInterface[ModelHypers]):
                         values=gradient_tensor.unsqueeze(-1),
                         samples=samples.to(gradient_tensor.device),
                         components=components,
-                        properties=Labels("energy", torch.zeros((1, 1), dtype=torch.long, device=device)),
+                        properties=Labels(
+                            "energy",
+                            torch.zeros((1, 1), dtype=torch.long, device=device),
+                            assume_unique=True,
+                        ),
                     ),
                 )
             return_dict[output_name] = TensorMap(
