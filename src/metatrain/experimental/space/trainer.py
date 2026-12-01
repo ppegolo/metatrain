@@ -809,15 +809,20 @@ class Trainer(TrainerInterface[TrainerHypers, ModelHypers]):
 
             with torch.no_grad():
                 val_loss = 0.0
-                for batch in val_dataloader:
-                    systems, targets, extra_data = unpack_batch(batch)
+                val_batches = iter(val_dataloader)
+                batch = next(val_batches, None)
+                unpacked = unpack_batch(batch) if batch is not None else None
+                while unpacked is not None:
                     systems, targets, extra_data = batch_to(
-                        systems, targets, extra_data, dtype=dtype, device=device
+                        *unpacked, dtype=dtype, device=device
                     )
 
                     predictions = model(
                         systems, _get_requested_outputs(targets, dataset_info.targets)
                     )
+
+                    batch = next(val_batches, None)
+                    unpacked = unpack_batch(batch) if batch is not None else None
 
                     # average by the number of atoms
                     predictions = average_by_num_atoms(

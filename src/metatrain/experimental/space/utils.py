@@ -4,6 +4,15 @@ import torch
 from metatomic.torch import NeighborListOptions, System
 
 
+def _to_device(values: List[int], device: torch.device) -> torch.Tensor:
+    """``values`` as an int64 tensor on ``device``, through pinned memory for GPUs, so
+    that the copy does not wait for the work queued on the device."""
+    tensor = torch.tensor(values, dtype=torch.int64)
+    if device.type == "cuda":
+        tensor = tensor.pin_memory()
+    return tensor.to(device, non_blocking=True)
+
+
 def systems_to_batch(
     systems: List[System], nl_options: NeighborListOptions
 ) -> Dict[str, torch.Tensor]:
@@ -31,65 +40,31 @@ def systems_to_batch(
     """
     device = systems[0].positions.device
 
-    positions_list = []
-    species_list = []
-    cells_list = []
-    n_atoms_list: List[int] = []
-    edge_index_list = []
-    cell_shifts_list = []
-    centers_list = []
-    structures_centers_list = []
-    structure_pairs_list = []
+    samples = [system.get_neighbor_list(nl_options).samples.values for system in systems]
+    n_atoms_list = [len(system.positions) for system in systems]
+    n_pairs_list = [len(s) for s in samples]
 
-    cumulative_num_atoms = 0
-    for i, system in enumerate(systems):
-        n_atoms_i = len(system.positions)
-        n_atoms_list.append(n_atoms_i)
-
-        positions_list.append(system.positions)
-        species_list.append(system.types)
-        cells_list.append(system.cell)
-
-        nl = system.get_neighbor_list(nl_options)
-        samples = nl.samples.values
-        edge_indices = samples[:, :2]  # center and neighbor indices
-        cell_shifts_item = samples[:, 2:]  # cell shift vectors for periodic images
-
-        # Create global indices by adding cumulative offset
-        global_center_indices = edge_indices[:, 0] + cumulative_num_atoms
-        global_neighbor_indices = edge_indices[:, 1] + cumulative_num_atoms
-
-        edge_index_list.append(
-            torch.stack([global_center_indices, global_neighbor_indices], dim=1)
-        )
-        cell_shifts_list.append(cell_shifts_item)
-
-        centers_list.append(torch.arange(n_atoms_i, device=device, dtype=torch.int32))
-        structures_centers_list.append(
-            torch.full((n_atoms_i,), i, device=device, dtype=torch.int32)
-        )
-        structure_pairs_list.append(
-            torch.full((len(edge_indices),), i, device=device, dtype=torch.int32)
-        )
-
-        cumulative_num_atoms += n_atoms_i
-
-    positions = torch.cat(positions_list, dim=0)
-    species = torch.cat(species_list, dim=0)
-    cells = torch.stack(cells_list, dim=0)
-    n_atoms = torch.cat(
-        [torch.full((1,), n, device=device, dtype=torch.int64) for n in n_atoms_list]
+    positions = torch.cat([system.positions for system in systems], dim=0)
+    species = torch.cat([system.types for system in systems], dim=0)
+    cells = torch.stack([system.cell for system in systems], dim=0)
+    n_atoms = _to_device(n_atoms_list, device)
+    n_pairs = _to_device(n_pairs_list, device)
+    structures = torch.arange(len(systems), device=device, dtype=torch.int32)
+    structure_offsets = (torch.cumsum(n_atoms, dim=0) - n_atoms).to(torch.int32)
+    structure_centers = torch.repeat_interleave(
+        structures, n_atoms, output_size=sum(n_atoms_list)
     )
-    pairs = torch.cat(edge_index_list, dim=0)
-    cell_shifts = torch.cat(cell_shifts_list, dim=0)
-    centers = torch.cat(centers_list, dim=0)
-    structure_centers = torch.cat(structures_centers_list, dim=0)
-    structure_pairs = torch.cat(structure_pairs_list, dim=0)
-
-    # Compute structure offsets (cumulative sum of n_atoms, starting with 0)
-    structure_offsets = torch.zeros(len(systems), device=device, dtype=torch.int32)
-    if len(systems) > 1:
-        structure_offsets[1:] = torch.cumsum(n_atoms[:-1].to(torch.int32), dim=0)
+    structure_pairs = torch.repeat_interleave(
+        structures, n_pairs, output_size=sum(n_pairs_list)
+    )
+    centers = (
+        torch.arange(len(positions), device=device, dtype=torch.int32)
+        - structure_offsets[structure_centers]
+    )
+    # samples are (center, neighbor, cell shift a, b, c), with indices within each system
+    samples_all = torch.cat(samples, dim=0)
+    pairs = samples_all[:, :2] + structure_offsets[structure_pairs].unsqueeze(1)
+    cell_shifts = samples_all[:, 2:]
 
     batch_dict = {
         "positions": positions,
