@@ -263,7 +263,8 @@ class TrainerHypers(TypedDict):
     precision, several times faster. The radial functions come from tables rebuilt at
     every step; with ``radial_basis.cutoff_after_mlp`` all of them do, otherwise the
     edges in the cutoff region still evaluate the radial MLPs. Requires ``l_max <= 2``;
-    CUDA graphs need a fixed cutoff (``num_neighbors_adaptive: null``).
+    CUDA graphs need a fixed cutoff (``num_neighbors_adaptive: null``). Needs Triton
+    (``pip install triton``), which is not installed with the architecture.
     """
 
     distributed: NotRequired[bool]
