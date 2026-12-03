@@ -1,0 +1,108 @@
+import pytest
+import torch
+from metatomic.torch import ModelOutput
+
+from metatrain.experimental.space.fast.train import TrainingModel
+
+from .fast_utils import build_model, make_system, srtio3, water_box
+
+
+HYPERS = {
+    "default": {},
+    "fixed_cutoff": {"num_neighbors_adaptive": None, "cutoff": 4.0},
+    "rectangular": {"force_rectangular": True, "num_element_channels": 32},
+    "cutoff_after_mlp": {
+        "num_neighbors_adaptive": None,
+        "cutoff": 4.0,
+        "radial_basis": {"cutoff_after_mlp": True},
+    },
+    "message_cutoff": {
+        "num_neighbors_adaptive": None,
+        "cutoff": 4.0,
+        "message_cutoff": 3.0,
+        "radial_basis": {"cutoff_after_mlp": True},
+    },
+}
+
+OUTPUTS = {
+    "energy": ModelOutput(per_atom=False, explicit_gradients=["positions", "strain"])
+}
+
+
+def loss_and_grads(model, systems):
+    """Energies, forces, strain gradients, and the parameter gradients of a loss on
+    all three."""
+    model.zero_grad()
+    block = model(systems, OUTPUTS)["energy"].block()
+    f = block.gradient("positions").values
+    s = block.gradient("strain").values
+    loss = (block.values**2).sum() + (f**2).sum() + (s**2).sum()
+    loss.backward()
+    grads = {
+        n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None
+    }
+    return block.values.detach(), f.detach(), s.detach(), grads
+
+
+@pytest.mark.parametrize("hypers", HYPERS.keys())
+def test_training_model_matches_gradient_model(hypers):
+    dtype = torch.float64
+    model, fast = (
+        build_model(dtype, seed=3, atomic_types=(1, 8, 22, 38), **HYPERS[hypers]).cuda()
+        for _ in range(2)
+    )
+    model.module = model.gradient_model
+    fast.module = TrainingModel(fast.gradient_model.module)
+    systems = [
+        make_system(water_box(27, seed=1), model, dtype, "cuda"),
+        make_system(srtio3(2, seed=2), model, dtype, "cuda"),
+    ]
+    reference = loss_and_grads(model, systems)
+    result = loss_and_grads(fast, systems)
+
+    # the radial functions come from cubic tables, to ~1e-7 relative
+    for a, b, tol in zip(result[:3], reference[:3], [1e-9, 1e-6, 1e-6], strict=True):
+        assert (a - b).abs().max() < tol * b.abs().max()
+    for name, g in reference[3].items():
+        if g.numel() == 0:
+            continue
+        if name not in result[3]:
+            # parameters of empty feature groups
+            assert g.count_nonzero() == 0, name
+            continue
+        assert (result[3][name] - g).abs().max() < 1e-6 * g.abs().max(), name
+
+
+# gradients of the kernels launched on a second stream accumulate on the first one
+@pytest.mark.filterwarnings("ignore:The AccumulateGrad node's stream does not match")
+@pytest.mark.parametrize("hypers", ["fixed_cutoff", "cutoff_after_mlp"])
+def test_training_model_cuda_graphs(hypers):
+    dtype = torch.float64
+    hypers = HYPERS[hypers]
+    eager, graphed = (
+        build_model(dtype, seed=3, atomic_types=(1, 8, 22, 38), **hypers).cuda()
+        for _ in range(2)
+    )
+    eager.module = TrainingModel(eager.gradient_model.module)
+    graphed.module = TrainingModel(graphed.gradient_model.module, cuda_graphs=True)
+    # two configurations of the same sizes replay one graph, a larger one needs a new
+    # capture, and a smaller one replays it
+    batches = [
+        [
+            make_system(water_box(27, seed=k), eager, dtype, "cuda"),
+            make_system(srtio3(2, seed=k), eager, dtype, "cuda"),
+        ]
+        for k in range(2)
+    ] + [
+        [make_system(water_box(64, seed=5), eager, dtype, "cuda")],
+        [make_system(water_box(27, seed=6), eager, dtype, "cuda")],
+    ]
+    for systems in batches:
+        reference = loss_and_grads(eager, systems)
+        result = loss_and_grads(graphed, systems)
+        for a, b in zip(result[:3], reference[:3], strict=True):
+            assert (a - b).abs().max() < 1e-10 * b.abs().max()
+        for name, g in reference[3].items():
+            if g.numel() > 0:
+                assert (result[3][name] - g).abs().max() < 1e-10 * g.abs().max(), name
+    assert graphed.module.n_captures == 2
