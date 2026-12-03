@@ -630,6 +630,8 @@ class Trainer(TrainerInterface[TrainerHypers, ModelHypers]):
             # if there are no new targets in the model (new parameters)
             if not self.has_new_targets:
                 optimizer.load_state_dict(self.optimizer_state_dict)
+                for group in optimizer.param_groups:
+                    group["weight_decay"] = self.hypers["weight_decay"]
 
         # Create a learning rate scheduler
         lr_scheduler = get_scheduler(optimizer, self.hypers, len(train_dataloader))
