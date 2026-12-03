@@ -40,7 +40,9 @@ def systems_to_batch(
     """
     device = systems[0].positions.device
 
-    samples = [system.get_neighbor_list(nl_options).samples.values for system in systems]
+    samples = [
+        system.get_neighbor_list(nl_options).samples.values for system in systems
+    ]
     n_atoms_list = [len(system.positions) for system in systems]
     n_pairs_list = [len(s) for s in samples]
 
@@ -61,7 +63,8 @@ def systems_to_batch(
         torch.arange(len(positions), device=device, dtype=torch.int32)
         - structure_offsets[structure_centers]
     )
-    # samples are (center, neighbor, cell shift a, b, c), with indices within each system
+    # samples are (center, neighbor, cell shift a, b, c), with indices within each
+    # system
     samples_all = torch.cat(samples, dim=0)
     pairs = samples_all[:, :2] + structure_offsets[structure_pairs].unsqueeze(1)
     cell_shifts = samples_all[:, 2:]

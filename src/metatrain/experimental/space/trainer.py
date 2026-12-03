@@ -575,7 +575,9 @@ class Trainer(TrainerInterface[TrainerHypers, ModelHypers]):
 
         if self.hypers["fast_training"]:
             if self.hypers["compile"]:
-                raise ValueError("`fast_training` and `compile` cannot be used together")
+                raise ValueError(
+                    "`fast_training` and `compile` cannot be used together"
+                )
             from .fast.train import TrainingModel
 
             space.module = TrainingModel(
@@ -732,7 +734,9 @@ class Trainer(TrainerInterface[TrainerHypers, ModelHypers]):
                             torch._foreach_copy_(ema_parameters, parameters)
                         else:
                             torch._foreach_lerp_(
-                                ema_parameters, parameters, 1.0 - self.hypers["ema_decay"]
+                                ema_parameters,
+                                parameters,
+                                1.0 - self.hypers["ema_decay"],
                             )
                         ema_updates += 1
                         ema_model.n_averaged.fill_(ema_updates)

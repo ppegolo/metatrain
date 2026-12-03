@@ -85,8 +85,12 @@ def build_radial_table(base_model, n_u: int, n_s: int):
     for chunk in torch.split(xs, max(1, 8192 // n_s)):
         x, s = torch.meshgrid(chunk, ss, indexing="ij")
         x, s = x.reshape(-1).contiguous(), s.reshape(-1).contiguous()
-        (f, fx), (fs, fxs) = jvp(g_dx, (x, s), (torch.zeros_like(x), torch.ones_like(s)))
-        rows.append(torch.stack([f, fx, fs, fxs], dim=1).reshape(len(chunk), n_s, 4, -1))
+        (f, fx), (fs, fxs) = jvp(
+            g_dx, (x, s), (torch.zeros_like(x), torch.ones_like(s))
+        )
+        rows.append(
+            torch.stack([f, fx, fs, fxs], dim=1).reshape(len(chunk), n_s, 4, -1)
+        )
     return torch.cat(rows)
 
 
@@ -98,7 +102,7 @@ def z_ranges(base_model, n_samples: int = 100001) -> List[Tuple[float, float]]:
     spliner = copy.deepcopy(pc.spliner).to(torch.float64)
     phi = torch.split(spliner.compute(x.to(pc.lengthscales.device)), pc.n_max_l, dim=1)
     ranges = []
-    for n, phi_l in zip(pc.n_max_l, phi):
+    for n, phi_l in zip(pc.n_max_l, phi, strict=True):
         if n != 1:
             ranges.append((0.0, 0.0))
             continue
@@ -128,7 +132,7 @@ def build_radial_table_1d(base_model, n_z: int):
                 continue
             lo, hi = ranges[l]
 
-            def g(t, l=l, lo=lo, hi=hi):
+            def g(t, mlp=mlp, l=l, lo=lo, hi=hi):  # noqa: E741
                 return _mlp(mlp.radial_mlps[str(l)], lo + (hi - lo) * t)
 
             f, ft = jvp(g, (t,), (torch.ones_like(t),))
@@ -198,7 +202,7 @@ def factor_density_tables(c01, c23, offsets, neighbor_weights, out_weights, tole
     coefficients = torch.cat([c01, c23], dim=2)
     neighbor = torch.arange(len(c01), device=c01.device) % n_types
     tables, projections, columns = [], [], [0]
-    for offset, W, D in zip(offsets, neighbor_weights, out_weights):
+    for offset, W, D in zip(offsets, neighbor_weights, out_weights, strict=True):
         H = coefficients[..., offset : offset + W.shape[1]] * W[neighbor][:, None, None]
         H = H @ D
         value, slope = H[:, :, 0].flatten(0, 1), H[:, :, 1].flatten(0, 1)
@@ -290,8 +294,19 @@ def _load_node(ptr, mask):
 
 @triton.jit
 def _table_row(
-    T_ptr, x, s, col, c_mask, n_u, n_s, stride_u, stride_s, x_max,
-    STRIDE_C: tl.constexpr, STRIDE_Q: tl.constexpr, GRADS: tl.constexpr,
+    T_ptr,
+    x,
+    s,
+    col,
+    c_mask,
+    n_u,
+    n_s,
+    stride_u,
+    stride_s,
+    x_max,
+    STRIDE_C: tl.constexpr,
+    STRIDE_Q: tl.constexpr,
+    GRADS: tl.constexpr,
 ):
     """g(x, s)[col] for one edge, and with GRADS also dg/dx and dg/ds.
 
@@ -312,8 +327,11 @@ def _table_row(
     mu0, mu1, mv0, mv1 = mu0 * hu, mu1 * hu, mv0 * hs, mv1 * hs
     q = tl.arange(0, 4)
     ptr = (
-        T_ptr + iu.to(tl.int32) * stride_u + iv.to(tl.int32) * stride_s
-        + col[:, None] * STRIDE_C + q[None, :] * STRIDE_Q
+        T_ptr
+        + iu.to(tl.int32) * stride_u
+        + iv.to(tl.int32) * stride_s
+        + col[:, None] * STRIDE_C
+        + q[None, :] * STRIDE_Q
     )
     mask = (c_mask & (x < x_max))[:, None]
     if GRADS:
@@ -366,8 +384,17 @@ def _table_row(
 
 
 @triton.jit
-def _table_1d_row(T_ptr, t, col, c_mask, n_z, stride_z, STRIDE_C: tl.constexpr,
-                  STRIDE_Q: tl.constexpr, GRADS: tl.constexpr):
+def _table_1d_row(
+    T_ptr,
+    t,
+    col,
+    c_mask,
+    n_z,
+    stride_z,
+    STRIDE_C: tl.constexpr,
+    STRIDE_Q: tl.constexpr,
+    GRADS: tl.constexpr,
+):
     """g(t)[col] for one edge, and with GRADS also dg/dt, from the cubic coefficients
     (c0, c1, c2, c3) of the n_z - 1 intervals, a [n_z - 1, 4, C] table."""
     inv_h = n_z - 1.0
@@ -375,7 +402,12 @@ def _table_1d_row(T_ptr, t, col, c_mask, n_z, stride_z, STRIDE_C: tl.constexpr,
     iz = tl.minimum(tl.maximum(tl.floor(v), 0.0), n_z - 2.0)
     w = v - iz
     q = tl.arange(0, 4)
-    ptr = T_ptr + iz.to(tl.int32) * stride_z + col[:, None] * STRIDE_C + q[None, :] * STRIDE_Q
+    ptr = (
+        T_ptr
+        + iz.to(tl.int32) * stride_z
+        + col[:, None] * STRIDE_C
+        + q[None, :] * STRIDE_Q
+    )
     c = tl.load(ptr, mask=c_mask[:, None], other=0.0)
     c02, c13 = tl.split(tl.reshape(c, (c.shape[0], 2, 2)))
     c0, c2 = tl.split(c02)
@@ -387,8 +419,18 @@ def _table_1d_row(T_ptr, t, col, c_mask, n_z, stride_z, STRIDE_C: tl.constexpr,
 
 
 @triton.jit
-def _table_cubic_row(T01_ptr, T23_ptr, t, col, c_mask, n_z, stride_z,
-                     STRIDE_C: tl.constexpr, STRIDE_Q: tl.constexpr, GRADS: tl.constexpr):
+def _table_cubic_row(
+    T01_ptr,
+    T23_ptr,
+    t,
+    col,
+    c_mask,
+    n_z,
+    stride_z,
+    STRIDE_C: tl.constexpr,
+    STRIDE_Q: tl.constexpr,
+    GRADS: tl.constexpr,
+):
     """g(t)[col] for one edge, and with GRADS also dg/dt, from the cubic coefficients
     of ``cubic_coefficients``, (c0, c1) at T01 and (c2, c3) at T23, possibly in lower
     precision, both laid out as [n_z - 1, 2, C]."""
