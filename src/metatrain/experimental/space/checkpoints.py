@@ -176,3 +176,13 @@ def trainer_update_v5_v6(checkpoint: dict) -> None:
     """
     checkpoint["train_hypers"]["fast_training"] = False
 
+
+def trainer_update_v6_v7(checkpoint: dict) -> None:
+    """
+    Update trainer checkpoint from version 6 to version 7.
+
+    Adds the ``weight_decay`` hyperparameter, zero.
+
+    :param checkpoint: The checkpoint to update.
+    """
+    checkpoint["train_hypers"]["weight_decay"] = 0.0

@@ -153,7 +153,7 @@ def get_scheduler(
 
 
 class Trainer(TrainerInterface[TrainerHypers, ModelHypers]):
-    __checkpoint_version__ = 6
+    __checkpoint_version__ = 7
 
     def __init__(self, hypers: TrainerHypers) -> None:
         super().__init__(hypers)
@@ -618,8 +618,10 @@ class Trainer(TrainerInterface[TrainerHypers, ModelHypers]):
                 logging.info(f"\t{name}::{grad}: {ginfo}")
 
         # Create an optimizer:
-        optimizer = torch.optim.Adam(
-            model.parameters(), lr=self.hypers["learning_rate"]
+        optimizer = torch.optim.AdamW(
+            model.parameters(),
+            lr=self.hypers["learning_rate"],
+            weight_decay=self.hypers["weight_decay"],
         )
         if self.optimizer_state_dict is not None:
             # try to load the optimizer state dict, but this is only possible
