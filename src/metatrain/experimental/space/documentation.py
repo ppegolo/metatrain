@@ -311,6 +311,9 @@ class TrainerHypers(TypedDict):
     few epochs and/or instabilities.
     """
 
+    weight_decay: float = 0.0
+    """Decoupled weight decay of the optimizer (AdamW), applied to all parameters."""
+
     warmup_fraction: float = 0.01
     """Fraction of training steps for learning rate warmup."""
 
