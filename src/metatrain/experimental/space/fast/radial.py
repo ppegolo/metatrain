@@ -1,4 +1,5 @@
 import copy
+import math
 from typing import List, Tuple
 
 import torch
@@ -170,6 +171,42 @@ def build_pair_radial_table(
             c01.append(t01.to(dtype))
             c23.append(t23.to(low))
     return torch.stack(c01), torch.stack(c23)
+
+
+def factor_density_tables(c01, c23, offsets, neighbor_weights, out_weights, tolerance):
+    """Low-rank form, over the channels, of the densities of the invariant layer after
+    their linear layers: with the pair tables ``c01``, ``c23`` of
+    ``build_pair_radial_table``, the density of order l is the sum over the neighbors
+    of Y R_l[pair] W_l[neighbor type], and its features are this times D_l. The
+    functions H_l[pair] = (R_l[pair] W_l[neighbor type]) D_l are projected on their
+    leading right singular vectors V_l, as many (in multiples of 32) as singular values
+    exceed ``tolerance`` times the largest one, so that the features are
+    (sum over the neighbors of Y H_l[pair] V_l^T) V_l.
+
+    :param offsets: column of the channels of each order l in the tables
+    :param neighbor_weights: W_l [S, K_l] of each atomic type
+    :param out_weights: D_l [K_l, K_out]
+    :return: the tables of the H_l V_l^T, as ``c01`` and ``c23``, the column of each
+        order in them, and the V_l [Q_l, K_out]
+    """
+    n_types = neighbor_weights[0].shape[0]
+    coefficients = torch.cat([c01, c23], dim=2)
+    neighbor = torch.arange(len(c01), device=c01.device) % n_types
+    tables, projections, columns = [], [], [0]
+    for offset, W, D in zip(offsets, neighbor_weights, out_weights):
+        H = coefficients[..., offset : offset + W.shape[1]] * W[neighbor][:, None, None]
+        H = H @ D
+        value, slope = H[:, :, 0].flatten(0, 1), H[:, :, 1].flatten(0, 1)
+        _, S, Vh = torch.linalg.svd(
+            torch.cat([value / value.norm(), slope / slope.norm()]), full_matrices=False
+        )
+        rank = int((S > tolerance * S[0]).sum())
+        V = Vh[: min(len(Vh), 32 * math.ceil(rank / 32))]
+        tables.append(H @ V.T)
+        projections.append(V)
+        columns.append(columns[-1] + len(V))
+    table = torch.cat(tables, dim=-1)
+    return table[:, :, :2], table[:, :, 2:], columns[:-1], projections
 
 
 def cubic_coefficients(table):
@@ -354,11 +391,11 @@ def _table_cubic_row(T01_ptr, T23_ptr, t, col, c_mask, n_z, stride_z,
     v = t * inv_h
     iz = tl.minimum(tl.maximum(tl.floor(v), 0.0), n_z - 2.0)
     w = v - iz
-    q = tl.arange(0, 2)
-    offset = iz.to(tl.int32) * stride_z + col[:, None] * STRIDE_C + q[None, :] * STRIDE_Q
-    c0, c1 = tl.split(tl.load(T01_ptr + offset, mask=c_mask[:, None], other=0.0))
-    c23 = tl.load(T23_ptr + offset, mask=c_mask[:, None], other=0.0).to(c0.dtype)
-    c2, c3 = tl.split(c23)
+    offset = iz.to(tl.int32) * stride_z + col * STRIDE_C
+    c0 = tl.load(T01_ptr + offset, mask=c_mask, other=0.0)
+    c1 = tl.load(T01_ptr + offset + STRIDE_Q, mask=c_mask, other=0.0)
+    c2 = tl.load(T23_ptr + offset, mask=c_mask, other=0.0).to(c0.dtype)
+    c3 = tl.load(T23_ptr + offset + STRIDE_Q, mask=c_mask, other=0.0).to(c0.dtype)
     value = c0 + w * (c1 + w * (c2 + w * c3))
     if GRADS:
         return value, (c1 + w * (2.0 * c2 + 3.0 * w * c3)) * inv_h
