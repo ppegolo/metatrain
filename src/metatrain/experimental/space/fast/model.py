@@ -11,6 +11,13 @@ from ..modules.tensor_product import (
     split_up_features,
 )
 from .edges import EdgeFeatures, NeighborCounts, PairGeometry, spherical_harmonics_scale
+from .message import (
+    EdgeIndex,
+    EquivariantMessage,
+    GroupSpec,
+    InvariantDensity,
+    RadialTables,
+)
 from .node import (
     CGChain,
     ComponentTransform,
@@ -20,14 +27,13 @@ from .node import (
     fold_cg_weights,
     fold_message_weights,
 )
-from .message import EdgeIndex, EquivariantMessage, GroupSpec, InvariantDensity, RadialTables
 from .radial import (
     build_pair_radial_table,
-    factor_density_tables,
-    cubic_coefficients,
-    radial_mlps,
     build_radial_table,
     build_radial_table_1d,
+    cubic_coefficients,
+    factor_density_tables,
+    radial_mlps,
     spline_intervals,
     z_ranges,
 )
@@ -40,9 +46,9 @@ class FastSPACE(torch.nn.Module):
     """Inference-only replacement for the SPACE ``BaseModel``.
 
     The radial MLPs, whose input is phi_l(x) s with x the scaled distance and s the
-    cutoff function value, are replaced by tables: a 1D cubic table in z = phi_l(x) s for
-    the orders l with a single basis function, and a bicubic table in (x, s) for the
-    others. Message passing uses fused Triton kernels over center-sorted edges.
+    cutoff function value, are replaced by tables: a 1D cubic table in z = phi_l(x) s
+    for the orders l with a single basis function, and a bicubic table in (x, s) for
+    the others. Message passing uses fused Triton kernels over center-sorted edges.
     """
 
     def __init__(
@@ -127,14 +133,20 @@ class FastSPACE(torch.nn.Module):
         mp = base_model.invariant_message_passer
         self.linear_out_weights = [
             (
-                linear.linear_layer.weight.T * linear.n_feat_in ** (-0.5) * mp.message_scaling
-            ).detach().contiguous()
+                linear.linear_layer.weight.T
+                * linear.n_feat_in ** (-0.5)
+                * mp.message_scaling
+            )
+            .detach()
+            .contiguous()
             for linear in mp.linear_out
         ]
         # the matrix U of each group between the spherical and the compact basis, as
         # ``ComponentTransform`` takes it, or None where it is the identity
         self.couplings = [
-            None if U.numel() == 1 and float(U) == 1.0 else component_matrix(U.to(dtype))
+            None
+            if U.numel() == 1 and float(U) == 1.0
+            else component_matrix(U.to(dtype))
             for U in (base_model.U_dict[group.padded_l] for group in self.groups)
         ]
         # the CG iterations of the smaller groups run on a side stream, concurrently
@@ -196,7 +208,9 @@ class FastSPACE(torch.nn.Module):
         k_max_l = bm.k_max_l
         # other types map to -1
         device = bm.precomputer.lengthscales.device
-        self.type_index = torch.full_like(bm.species_to_species_index, -1, device=device)
+        self.type_index = torch.full_like(
+            bm.species_to_species_index, -1, device=device
+        )
         for i, z in enumerate(self.pair_types):
             self.type_index[z] = i
         # the quadratic and cubic coefficients, which carry little of the value and
@@ -215,6 +229,7 @@ class FastSPACE(torch.nn.Module):
                 for t in zip(
                     torch.split(c01, sum(k_max_l), dim=-1),
                     torch.split(c23, sum(k_max_l), dim=-1),
+                    strict=True,
                 )
             ]
         layers = tables[pc.r_cut][:1] + tables[pc.message_r_cut][1:]
@@ -223,19 +238,27 @@ class FastSPACE(torch.nn.Module):
         mp = bm.invariant_message_passer
         with torch.no_grad():
             embedding = bm.center_embedder(
-                bm.species_to_species_index[torch.tensor(self.pair_types, device=device)]
+                bm.species_to_species_index[
+                    torch.tensor(self.pair_types, device=device)
+                ]
             ).unsqueeze(1)
             center_embedding = mp.rmsnorm(embedding).squeeze(1)
-            neighbor_weights = [linear(center_embedding).double() for linear in mp.linear_in]
+            neighbor_weights = [
+                linear(center_embedding).double() for linear in mp.linear_in
+            ]
         t01, t23, self.density_offsets, projections = factor_density_tables(
-            *layers[0], self.radial_offsets, neighbor_weights,
+            *layers[0],
+            self.radial_offsets,
+            neighbor_weights,
             [w.double().to(device) for w in self.linear_out_weights],
             1e-6 if dtype == torch.float32 else 1e-13,
         )
         layers[0] = [t01, t23]
         self.density_weights = [p.to(dtype).contiguous() for p in projections]
         self.radial_tables = [
-            RadialTables(t23.to(low).contiguous(), t01.to(dtype).contiguous(), 0, pair=True)
+            RadialTables(
+                t23.to(low).contiguous(), t01.to(dtype).contiguous(), 0, pair=True
+            )
             for t01, t23 in layers
         ]
 
@@ -246,39 +269,57 @@ class FastSPACE(torch.nn.Module):
         # with the cutoff on the MLP outputs, the radial functions are linear in s and
         # the (x, s) table is exact in s for all l
         one_d = [
-            n == 1 and not bm.precomputer.cutoff_after_mlp for n in bm.precomputer.n_max_l
+            n == 1 and not bm.precomputer.cutoff_after_mlp
+            for n in bm.precomputer.n_max_l
         ]
         self.pair = False
-        self.type_index = bm.species_to_species_index.to(bm.precomputer.lengthscales.device)
-        self._set_radial_offsets([
-            sum(k for k, o in zip(k_max_l[:l], one_d[:l]) if o == one_d[l])
-            for l in range(l_max + 1)  # noqa: E741
-        ])
+        self.type_index = bm.species_to_species_index.to(
+            bm.precomputer.lengthscales.device
+        )
+        self._set_radial_offsets(
+            [
+                sum(
+                    k
+                    for k, o in zip(k_max_l[:l], one_d[:l], strict=True)
+                    if o == one_d[l]
+                )
+                for l in range(l_max + 1)  # noqa: E741
+            ]
+        )
         # channel-major storage: the kernels read each node as one vector per channel
         table_2d = build_radial_table(bm, self.n_u, self.n_s).to(dtype)
         layers_2d = torch.split(table_2d, sum(k_max_l), dim=-1)
-        columns_2d = torch.cat([
-            torch.arange(sum(k_max_l[:l]), sum(k_max_l[: l + 1]))
-            for l in range(l_max + 1)  # noqa: E741
-            if not one_d[l]
-        ] + [torch.zeros(0, dtype=torch.long)])
+        columns_2d = torch.cat(
+            [
+                torch.arange(sum(k_max_l[:l]), sum(k_max_l[: l + 1]))
+                for l in range(l_max + 1)  # noqa: E741
+                if not one_d[l]
+            ]
+            + [torch.zeros(0, dtype=torch.long)]
+        )
         if any(one_d):
             table_1d = torch.cat(
                 cubic_coefficients(build_radial_table_1d(bm, self.n_z)), dim=-2
             ).to(dtype)
             layers_1d = torch.split(
-                table_1d, sum(k for k, o in zip(k_max_l, one_d) if o), dim=-1
+                table_1d,
+                sum(k for k, o in zip(k_max_l, one_d, strict=True) if o),
+                dim=-1,
             )
         else:
             layers_1d = [table_2d.new_zeros(1, 4, 1)] * len(layers_2d)
         one_d_mask = sum(1 << l for l, o in enumerate(one_d) if o)  # noqa: E741
         self.radial_tables = [
             RadialTables(
-                _channel_major(t2[..., columns_2d.to(t2.device)] if len(columns_2d) else t2[..., :1]),
+                _channel_major(
+                    t2[..., columns_2d.to(t2.device)]
+                    if len(columns_2d)
+                    else t2[..., :1]
+                ),
                 _channel_major(t1),
                 one_d_mask,
             )
-            for t2, t1 in zip(layers_2d, layers_1d)
+            for t2, t1 in zip(layers_2d, layers_1d, strict=True)
         ]
 
     def _update_types(self, species: torch.Tensor):
@@ -319,7 +360,8 @@ class FastSPACE(torch.nn.Module):
         self.linear_out_weights = [fn(w) for w in self.linear_out_weights]
         self.density_weights = [fn(w) for w in self.density_weights]
         self.couplings = [
-            None if c is None else (fn(c[0]), fn(c[1]), c[2], c[3]) for c in self.couplings
+            None if c is None else (fn(c[0]), fn(c[1]), c[2], c[3])
+            for c in self.couplings
         ]
         self.message_weights = [
             [None if w is None else (fn(w[0]), w[1], fn(w[2])) for w in groups]
@@ -384,15 +426,13 @@ class FastSPACE(torch.nn.Module):
     ) -> Dict[str, Dict[int, torch.Tensor]]:
         bm = self.base
         device, dtype = batch["positions"].device, batch["positions"].dtype
-        bm.U_dict = {
-            k: U.to(device=device, dtype=dtype) for k, U in bm.U_dict.items()
-        }
+        bm.U_dict = {k: U.to(device=device, dtype=dtype) for k, U in bm.U_dict.items()}
         if self.pair and (not self.cuda_graphs or self._new_graph(batch)):
             self._update_types(batch["species"])
         if self.cuda_graphs:
             return self._graphed_outputs(batch)
         batch = dict(batch)
-        batch.update(zip(_PAIRS, self._sorted_pairs(batch)))
+        batch.update(zip(_PAIRS, self._sorted_pairs(batch), strict=True))
         return self._outputs(batch["species"], self.precompute(batch))
 
     def _sorted_pairs(self, batch: Dict[str, torch.Tensor], pad: int = 0):
@@ -402,13 +442,17 @@ class FastSPACE(torch.nn.Module):
         the next calls with the same tensors, which must not change in between."""
         pairs = tuple(batch[name] for name in _PAIRS)
         cache = self.pairs_cache
-        if cache is None or cache[1] != pad or any(a is not b for a, b in zip(pairs, cache[0])):
+        if (
+            cache is None
+            or cache[1] != pad
+            or any(a is not b for a, b in zip(pairs, cache[0], strict=True))
+        ):
             self.pairs_cache = None
             order = torch.argsort(pairs[0], stable=True)
             fills = (len(batch["species"]), 0, 0, 0)
             tensors = tuple(
                 torch.cat([p[order], p.new_full((pad,) + p.shape[1:], fill)])
-                for p, fill in zip(pairs, fills)
+                for p, fill in zip(pairs, fills, strict=True)
             )
             self.pairs_cache = cache = (pairs, pad, tensors)
         return cache[2]
@@ -428,7 +472,15 @@ class FastSPACE(torch.nn.Module):
         segments of all atoms, where the kernels never read them."""
         species = batch["species"]
         key, (centers, neighbors, shifts, structures) = self.padded_pairs(batch)
-        args = (batch["positions"], batch["cells"], shifts, centers, neighbors, structures, species)
+        args = (
+            batch["positions"],
+            batch["cells"],
+            shifts,
+            centers,
+            neighbors,
+            structures,
+            species,
+        )
         if key not in self.graphs:
             output_keys: List[Tuple[str, int]] = []
 
@@ -437,9 +489,7 @@ class FastSPACE(torch.nn.Module):
                 output_keys[:] = [(n, l) for n, d in outputs.items() for l in d]  # noqa: E741
                 return tuple(outputs[n][l] for n, l in output_keys)  # noqa: E741
 
-            samples = tuple(
-                a.detach().requires_grad_(a.requires_grad) for a in args
-            )
+            samples = tuple(a.detach().requires_grad_(a.requires_grad) for a in args)
             graphed = torch.cuda.make_graphed_callables(
                 flat_outputs, samples, allow_unused_input=True
             )
@@ -447,7 +497,7 @@ class FastSPACE(torch.nn.Module):
 
         graphed, output_keys = self.graphs[key]
         result: Dict[str, Dict[int, torch.Tensor]] = {}
-        for (name, l), tensor in zip(output_keys, graphed(*args)):  # noqa: E741
+        for (name, l), tensor in zip(output_keys, graphed(*args), strict=True):  # noqa: E741
             result.setdefault(name, {})[l] = tensor
         return result
 
@@ -459,7 +509,9 @@ class FastSPACE(torch.nn.Module):
         key = self._graph_key(batch)
         return key, self._sorted_pairs(batch, key[1] - len(batch["center_indices"]))
 
-    def padded_outputs(self, positions, cells, shifts, centers, neighbors, structures, species):
+    def padded_outputs(
+        self, positions, cells, shifts, centers, neighbors, structures, species
+    ):
         """The outputs of ``forward`` from the pairs of ``padded_pairs``, in operations
         whose shapes only depend on the size bucket and that do not synchronize with
         the device, as CUDA graphs need."""
@@ -468,15 +520,25 @@ class FastSPACE(torch.nn.Module):
         )
         return self._outputs(species, edges)
 
-    def _all_pairs_edges(self, positions, cells, shifts, centers, neighbors, structures, species):
+    def _all_pairs_edges(
+        self, positions, cells, shifts, centers, neighbors, structures, species
+    ):
         """Edge index, spherical harmonics and radial coordinates with one edge per
         candidate pair, for each of the cutoffs of the layers; pairs with center
         ``len(species)`` are padding."""
         pc = self.base.precomputer
         n_atoms = len(species)
         vectors, r, pair_cutoffs = self.pair_geometry(
-            positions, cells, shifts, centers, neighbors, structures, n_atoms,
-            pc.num_neighbors_adaptive, pc.r_cut, pc.cutoff_width,
+            positions,
+            cells,
+            shifts,
+            centers,
+            neighbors,
+            structures,
+            n_atoms,
+            pc.num_neighbors_adaptive,
+            pc.r_cut,
+            pc.cutoff_width,
         )
         spliner = pc.spliner
         edges = []
@@ -512,7 +574,9 @@ class FastSPACE(torch.nn.Module):
         if not self.pair:
             return None
         n_types = len(self.pair_types)
-        index = self.type_index[center_types] * n_types + self.type_index[neighbor_types]
+        index = (
+            self.type_index[center_types] * n_types + self.type_index[neighbor_types]
+        )
         return index.to(self.sh_scale.dtype)
 
     def _outputs(self, species, edges):
@@ -535,9 +599,11 @@ class FastSPACE(torch.nn.Module):
         densities = InvariantDensity.apply(
             index, self.radial_tables[0], self.density_offsets, K, sh, coords, *W
         )
-        for density, weight in zip(densities, self.density_weights):
+        for density, weight in zip(densities, self.density_weights, strict=True):
             out = density.reshape(-1, density.shape[-1]) @ weight
-            features.append(out.view(density.shape[0], density.shape[1], weight.shape[1]))
+            features.append(
+                out.view(density.shape[0], density.shape[1], weight.shape[1])
+            )
         features[0] = features[0] + element_embedding
 
         features = self._uncouple(features)
@@ -565,11 +631,16 @@ class FastSPACE(torch.nn.Module):
         [N, d, d, K] for each group."""
         uncoupled = []
         for group, coupling, parts in zip(
-            self.groups, self.couplings, split_up_features(features, self.base.k_max_l)
+            self.groups,
+            self.couplings,
+            split_up_features(features, self.base.k_max_l),
+            strict=True,
         ):
             d = group.d
             if len(parts) < d:
-                parts = parts + [parts[0].new_zeros((len(parts[0]), 2 * d - 1, group.K))]
+                parts = parts + [
+                    parts[0].new_zeros((len(parts[0]), 2 * d - 1, group.K))
+                ]
             stacked = torch.cat(parts, dim=1)
             if coupling is not None and group.K > 0:
                 stacked = ComponentTransform.apply(stacked, coupling, False)
@@ -579,7 +650,9 @@ class FastSPACE(torch.nn.Module):
     def _couple(self, features: List[torch.Tensor]) -> List[torch.Tensor]:
         """The inverse of ``_uncouple``."""
         coupled = []
-        for group, coupling, f in zip(self.groups, self.couplings, features):
+        for group, coupling, f in zip(
+            self.groups, self.couplings, features, strict=True
+        ):
             d = group.d
             stacked = f.reshape(len(f), d * d, group.K)
             if coupling is not None and group.K > 0:
@@ -599,7 +672,9 @@ class FastSPACE(torch.nn.Module):
         if pooled is not None:
             for g, weights in enumerate(self.message_weights[block - 1]):
                 if weights is not None:
-                    features[g] = ResidualLinear.apply(features[g], pooled[g], weights[2])
+                    features[g] = ResidualLinear.apply(
+                        features[g], pooled[g], weights[2]
+                    )
         main = self.main_group
         if features[main].is_cuda:
             if self.side_stream is None:
@@ -624,21 +699,25 @@ class FastSPACE(torch.nn.Module):
             return features, None
         h = [
             f if weights is None else NormLinear.apply(f, weights[0], weights[1])
-            for f, weights in zip(features, self.message_weights[block])
+            for f, weights in zip(features, self.message_weights[block], strict=True)
         ]
         return features, h
 
     def _cg_chain(self, block: int, group: int, X):
         key = (block, group, X.dtype)
         if key not in self.chain_weights:
-            weights = [w[group] for w in self.cg_weights[block] if w[group] is not None]
+            weights = [g for w in self.cg_weights[block] if (g := w[group]) is not None]
             if X.dtype == torch.float32:
-                weights = [(w_in.half(), w_out.half(), eps) for w_in, w_out, eps in weights]
+                weights = [
+                    (w_in.half(), w_out.half(), eps) for w_in, w_out, eps in weights
+                ]
             self.chain_weights[key] = weights
         weights = self.chain_weights[key]
         return CGChain.apply(X, weights) if weights else X
 
-    def _heads(self, features: List[torch.Tensor]) -> Dict[str, Dict[int, torch.Tensor]]:
+    def _heads(
+        self, features: List[torch.Tensor]
+    ) -> Dict[str, Dict[int, torch.Tensor]]:
         bm = self.base
         return_dict: Dict[str, Dict[int, torch.Tensor]] = {
             "feature": {l: t for l, t in enumerate(features)}  # noqa: E741
@@ -704,7 +783,8 @@ def _pair_geometry(
     atomic_cutoffs = probe_cutoffs @ cutoff_weights.T
     centers = centers.clamp(max=n_atoms - 1)
     pair_cutoffs = (
-        atomic_cutoffs.index_select(0, centers) + atomic_cutoffs.index_select(0, neighbors)
+        atomic_cutoffs.index_select(0, centers)
+        + atomic_cutoffs.index_select(0, neighbors)
     ) / 2.0
     return vectors, r, pair_cutoffs
 
@@ -736,7 +816,10 @@ def _edge_features(
     inside = x < 10.0
     phi = spliner.compute(torch.where(inside, x, 5.0))
     phi = torch.where(inside.unsqueeze(1), phi, 0.0) * s.unsqueeze(1)
-    t = [(phi[:, col] - lo) * inv for col, lo, inv in zip(phi_columns, z_min, z_inv_span)]
+    t = [
+        (phi[:, col] - lo) * inv
+        for col, lo, inv in zip(phi_columns, z_min, z_inv_span, strict=True)
+    ]
     return sh, torch.stack([x, s] + t, dim=1)
 
 
@@ -772,7 +855,14 @@ def make_fast(
     """
     model.requires_grad_(False)
     model.module = FastSPACE(
-        model.module.module, n_u, n_s, compile, cuda_graphs, n_z, n_r, atomic_types,
+        model.module.module,
+        n_u,
+        n_s,
+        compile,
+        cuda_graphs,
+        n_z,
+        n_r,
+        atomic_types,
         max_pair_table_gb,
     )
     return model

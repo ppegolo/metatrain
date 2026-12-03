@@ -1,3 +1,4 @@
+# mypy: disable-error-code="assignment"
 """CG iteration (RMSNorm -> linear -> tensor product -> linear -> residual) as two
 GEMMs around one elementwise kernel.
 
@@ -38,7 +39,9 @@ def _load_rows_2d(ptr, a, a_mask, R: tl.constexpr, K, c, c_mask, HALF: tl.conste
     out = ()
     mask = a_mask[:, None] & c_mask[None, :]
     for r in tl.static_range(R):
-        tile = tl.load(ptr + a[:, None] * (R * K) + r * K + c[None, :], mask=mask, other=0.0)
+        tile = tl.load(
+            ptr + a[:, None] * (R * K) + r * K + c[None, :], mask=mask, other=0.0
+        )
         if HALF:
             tile = tile.to(tl.float32)
         out = out + (tile,)
@@ -68,8 +71,18 @@ def _inverse_rms2(X, eps, D2: tl.constexpr, K):
 
 @triton.jit
 def _tp_forward_kernel(
-    X_ptr, U_ptr, P_ptr, Y_ptr, N, K, K2, eps,
-    D: tl.constexpr, BA: tl.constexpr, BK: tl.constexpr, BK2: tl.constexpr,
+    X_ptr,
+    U_ptr,
+    P_ptr,
+    Y_ptr,
+    N,
+    K,
+    K2,
+    eps,
+    D: tl.constexpr,
+    BA: tl.constexpr,
+    BK: tl.constexpr,
+    BK2: tl.constexpr,
     HALF: tl.constexpr,
 ):
     """P = r^2 (U U), and Y = X, to which the output GEMM adds P @ W_out"""
@@ -82,7 +95,8 @@ def _tp_forward_kernel(
     for r in tl.static_range(D * D):
         tl.store(
             Y_ptr + a[:, None] * (D * D * K) + r * K + k[None, :],
-            X[r].to(Y_ptr.dtype.element_ty), mask=a_mask[:, None] & k_mask[None, :],
+            X[r].to(Y_ptr.dtype.element_ty),
+            mask=a_mask[:, None] & k_mask[None, :],
         )
     c = tl.arange(0, BK2)
     c_mask = c < K2
@@ -92,14 +106,27 @@ def _tp_forward_kernel(
     for r in tl.static_range(D * D):
         tl.store(
             P_ptr + a[:, None] * (D * D * K2) + r * K2 + c[None, :],
-            (P[r] * r2[:, None]).to(P_ptr.dtype.element_ty), mask=mask,
+            (P[r] * r2[:, None]).to(P_ptr.dtype.element_ty),
+            mask=mask,
         )
 
 
 @triton.jit
 def _tp_backward_kernel(
-    X_ptr, G_ptr, U_ptr, GW_ptr, dU_ptr, G2_ptr, N, K, K2, eps,
-    D: tl.constexpr, BA: tl.constexpr, BK: tl.constexpr, BK2: tl.constexpr,
+    X_ptr,
+    G_ptr,
+    U_ptr,
+    GW_ptr,
+    dU_ptr,
+    G2_ptr,
+    N,
+    K,
+    K2,
+    eps,
+    D: tl.constexpr,
+    BA: tl.constexpr,
+    BK: tl.constexpr,
+    BK2: tl.constexpr,
     HALF: tl.constexpr,
 ):
     """With GW = G @ W_out^T: dU = r^2 (GW U^T + U^T GW) over the components, and
@@ -129,7 +156,8 @@ def _tp_backward_kernel(
                 du += GW[i * D + m] * U[j * D + m] + U[m * D + i] * GW[m * D + j]
             tl.store(
                 dU_ptr + a[:, None] * (D * D * K2) + (i * D + j) * K2 + c[None, :],
-                (du * r2[:, None]).to(dU_ptr.dtype.element_ty), mask=mask,
+                (du * r2[:, None]).to(dU_ptr.dtype.element_ty),
+                mask=mask,
             )
 
     coef = -2.0 * r2 * r2 * sigma / (D * D * K)
@@ -149,7 +177,9 @@ def _launch(d: int, n_atoms: int, K2: int):
 
 
 @triton.jit
-def _scale_kernel(src_ptr, dst_ptr, scale_ptr, n, INVERSE: tl.constexpr, BLOCK: tl.constexpr):
+def _scale_kernel(
+    src_ptr, dst_ptr, scale_ptr, n, INVERSE: tl.constexpr, BLOCK: tl.constexpr
+):
     """dst = src * scale, or src / scale with INVERSE, in the precision of dst"""
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = i < n
@@ -196,8 +226,20 @@ class CGChain(torch.autograd.Function):
             y = torch.empty_like(x)
             grid, BA, num_warps = _launch(d, N, K2)
             _tp_forward_kernel[grid](
-                x, U, P, y, N, K, K2, eps, D=d, BA=BA, BK=_next_pow2(K),
-                BK2=_next_pow2(K2), HALF=half, num_warps=num_warps,
+                x,
+                U,
+                P,
+                y,
+                N,
+                K,
+                K2,
+                eps,
+                D=d,
+                BA=BA,
+                BK=_next_pow2(K),
+                BK2=_next_pow2(K2),
+                HALF=half,
+                num_warps=num_warps,
             )
             y.view(-1, K).addmm_(P, W_out)
             inputs.append(x)
@@ -211,11 +253,15 @@ class CGChain(torch.autograd.Function):
         half = G.dtype == torch.float32
         G = G.contiguous()
         if half:
-            scale = 16.0 / (torch.linalg.vector_norm(G, float("inf")) + 1e-30).reshape(1)
+            scale = 16.0 / (torch.linalg.vector_norm(G, float("inf")) + 1e-30).reshape(
+                1
+            )
             g = _scaled(G, scale, torch.float16, False)
         else:
             g = G
-        for (W_in, W_out, eps), x in zip(reversed(ctx.weights), reversed(ctx.inputs)):
+        for (W_in, W_out, eps), x in zip(
+            reversed(ctx.weights), reversed(ctx.inputs), strict=True
+        ):
             K2 = W_in.shape[1]
             U = x.view(-1, K) @ W_in
             GW = g.view(-1, K) @ W_out.T
@@ -223,8 +269,22 @@ class CGChain(torch.autograd.Function):
             g2 = torch.empty_like(g)
             grid, BA, num_warps = _launch(d, N, K2)
             _tp_backward_kernel[grid](
-                x, g, U, GW, dU, g2, N, K, K2, eps, D=d, BA=BA, BK=_next_pow2(K),
-                BK2=_next_pow2(K2), HALF=half, num_warps=num_warps,
+                x,
+                g,
+                U,
+                GW,
+                dU,
+                g2,
+                N,
+                K,
+                K2,
+                eps,
+                D=d,
+                BA=BA,
+                BK=_next_pow2(K),
+                BK2=_next_pow2(K2),
+                HALF=half,
+                num_warps=num_warps,
             )
             g2.view(-1, K).addmm_(dU, W_in.T)
             g = g2
@@ -245,8 +305,16 @@ def _tensor_cores():
 
 @triton.jit
 def _norm_scale_kernel(
-    X_ptr, H_ptr, N, K, K2, eps,
-    D: tl.constexpr, BA: tl.constexpr, BK: tl.constexpr, BK2: tl.constexpr,
+    X_ptr,
+    H_ptr,
+    N,
+    K,
+    K2,
+    eps,
+    D: tl.constexpr,
+    BA: tl.constexpr,
+    BK: tl.constexpr,
+    BK2: tl.constexpr,
 ):
     """H <- r H, with r = 1 / sqrt(mean(X^2) + eps) per atom"""
     a = tl.program_id(0) * BA + tl.arange(0, BA)
@@ -263,8 +331,18 @@ def _norm_scale_kernel(
 
 @triton.jit
 def _norm_scale_backward_kernel(
-    X_ptr, G_ptr, H_ptr, GX_ptr, N, K, K2, eps,
-    D: tl.constexpr, BA: tl.constexpr, BK: tl.constexpr, BK2: tl.constexpr,
+    X_ptr,
+    G_ptr,
+    H_ptr,
+    GX_ptr,
+    N,
+    K,
+    K2,
+    eps,
+    D: tl.constexpr,
+    BA: tl.constexpr,
+    BK: tl.constexpr,
+    BK2: tl.constexpr,
 ):
     """With GX = G @ W^T: GX <- r GX - r^2 sum(G * H) / n X, the gradient of
     H = r X @ W with respect to X."""
@@ -303,7 +381,16 @@ class NormLinear(torch.autograd.Function):
             H = X.view(-1, K) @ W
         grid, BA, num_warps = _launch(d, N, max(K, K2))
         _norm_scale_kernel[grid](
-            X, H, N, K, K2, eps, D=d, BA=BA, BK=_next_pow2(K), BK2=_next_pow2(K2),
+            X,
+            H,
+            N,
+            K,
+            K2,
+            eps,
+            D=d,
+            BA=BA,
+            BK=_next_pow2(K),
+            BK2=_next_pow2(K2),
             num_warps=num_warps,
         )
         H = H.view(N, d, d, K2)
@@ -321,8 +408,19 @@ class NormLinear(torch.autograd.Function):
             GX = G.view(-1, K2) @ W.T
         grid, BA, num_warps = _launch(d, N, max(K, K2))
         _norm_scale_backward_kernel[grid](
-            X, G, H, GX, N, K, K2, ctx.eps, D=d, BA=BA, BK=_next_pow2(K),
-            BK2=_next_pow2(K2), num_warps=num_warps,
+            X,
+            G,
+            H,
+            GX,
+            N,
+            K,
+            K2,
+            ctx.eps,
+            D=d,
+            BA=BA,
+            BK=_next_pow2(K),
+            BK2=_next_pow2(K2),
+            num_warps=num_warps,
         )
         return GX.view_as(X), None, None
 
@@ -349,8 +447,15 @@ class ResidualLinear(torch.autograd.Function):
 
 @triton.jit
 def _component_kernel(
-    X_ptr, M_ptr, Y_ptr, N, K,
-    R: tl.constexpr, S: tl.constexpr, MASK: tl.constexpr, BA: tl.constexpr,
+    X_ptr,
+    M_ptr,
+    Y_ptr,
+    N,
+    K,
+    R: tl.constexpr,
+    S: tl.constexpr,
+    MASK: tl.constexpr,
+    BA: tl.constexpr,
     BK: tl.constexpr,
 ):
     """Y[n, r, c] = sum_s M[r, s] X[n, s, c], over the entries of M with bit
@@ -371,6 +476,7 @@ def _component_kernel(
 def component_matrix(M: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, int, int]:
     """M [R, S] and its transpose, each followed by the mask of its nonzero entries
     (bit ``r S + s``), as ``ComponentTransform`` takes them."""
+
     def bits(matrix):
         flat = matrix.reshape(-1).tolist()
         return sum(1 << i for i, value in enumerate(flat) if value != 0)
@@ -414,7 +520,9 @@ def fold_cg_weights(iteration, group: int, d: int):
     norm = iteration.rmsnorm.rmsnorms[group]
     lin_in = iteration.linear_in.linears[group]
     lin_out = iteration.linear_out.linears[group]
-    W_in = lin_in.linear_layer.weight * norm.weight[None, :] * lin_in.n_feat_in ** (-0.5)
+    W_in = (
+        lin_in.linear_layer.weight * norm.weight[None, :] * lin_in.n_feat_in ** (-0.5)
+    )
     W_out = lin_out.linear_layer.weight * lin_out.n_feat_in ** (-0.5) / math.sqrt(d)
     return W_in.T.detach().contiguous(), W_out.T.detach().contiguous(), norm.eps
 
@@ -426,6 +534,8 @@ def fold_message_weights(mp, group: int):
     norm = mp.rmsnorm.rmsnorms[group]
     lin_in = mp.linear_in.linears[group]
     lin_out = mp.linear_out.linears[group]
-    W_in = lin_in.linear_layer.weight * norm.weight[None, :] * lin_in.n_feat_in ** (-0.5)
+    W_in = (
+        lin_in.linear_layer.weight * norm.weight[None, :] * lin_in.n_feat_in ** (-0.5)
+    )
     W_out = lin_out.linear_layer.weight * lin_out.n_feat_in ** (-0.5)
     return W_in.T.detach().contiguous(), norm.eps, W_out.T.detach().contiguous()

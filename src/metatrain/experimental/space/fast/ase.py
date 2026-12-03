@@ -9,7 +9,7 @@ checkpoint act on the energy of each atom as an affine function of its atomic ty
 fitted against the full model whenever the atomic types change.
 """
 
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 import numpy as np
 import torch
@@ -53,7 +53,7 @@ class SPACECalculator(Calculator):
         self.model.eval()
         self.options: NeighborListOptions = self.model.requested_neighbor_lists()[0]
         self.skin = skin
-        options = {"compile": True, "cuda_graphs": True}
+        options: Dict[str, Any] = {"compile": True, "cuda_graphs": True}
         options.update(make_fast_options or {})
         # the graph is the one of the calculator, which includes the gradient
         self.cuda_graphs = options.pop("cuda_graphs")
@@ -111,7 +111,7 @@ class SPACECalculator(Calculator):
         else:
             _, _, cell, static, _, _ = self._graphs[key]
             cell.copy_(self._cell)
-            for old, new in zip(static, pairs):
+            for old, new in zip(static, pairs, strict=True):
                 old.copy_(new)
         self.fast.pairs_cache = None
         self._graph = self._graphs[key]
@@ -123,7 +123,12 @@ class SPACECalculator(Calculator):
 
         def run():
             raw = self.fast.padded_outputs(
-                static_positions, cell.unsqueeze(0), shifts, centers, neighbors, structures,
+                static_positions,
+                cell.unsqueeze(0),
+                shifts,
+                centers,
+                neighbors,
+                structures,
                 self._types,
             )["energy"][0].reshape(len(self._types))
             energies = self._atom_scale * raw + self._atom_shift
@@ -156,12 +161,14 @@ class SPACECalculator(Calculator):
             "center_indices": samples[:, 0],
             "neighbor_indices": samples[:, 1],
             "structure_centers": zeros_atoms,
-            "structure_pairs": torch.zeros(n_pairs, dtype=torch.int32, device=self.device),
+            "structure_pairs": torch.zeros(
+                n_pairs, dtype=torch.int32, device=self.device
+            ),
             "structure_offsets": torch.zeros(1, dtype=torch.int32, device=self.device),
         }
 
-    def _raw_energies(self, positions, batch=None) -> torch.Tensor:
-        batch = dict(self._batch if batch is None else batch)
+    def _raw_energies(self, positions, batch) -> torch.Tensor:
+        batch = dict(batch)
         batch["positions"] = positions
         predictions = self.fast(batch, ["energy"])
         return predictions["energy"][0].reshape(len(positions))
@@ -176,9 +183,15 @@ class SPACECalculator(Calculator):
         exact = vesin.metatomic.NeighborList(self.options, length_unit="angstrom")
         neighbors = exact.compute(system)
         system.add_neighbor_list(self.options, neighbors)
-        full = self.model(
-            [system], {"energy": ModelOutput(sample_kind="atom", unit="eV")}
-        )["energy"].block().values.reshape(-1).detach().double()
+        full = (
+            self.model(
+                [system], {"energy": ModelOutput(sample_kind="atom", unit="eV")}
+            )["energy"]
+            .block()
+            .values.reshape(-1)
+            .detach()
+            .double()
+        )
         batch = self._batch_of(neighbors.samples.values, types, cell)
         raw = self._raw_energies(positions, batch).detach().double()
         n_types = int(types.max()) + 1
@@ -190,10 +203,11 @@ class SPACECalculator(Calculator):
             solution = torch.linalg.lstsq(A, full[mask].unsqueeze(1)).solution
             scale[t], shift[t] = solution[0, 0], solution[1, 0]
             residual = (A @ solution).squeeze(1) - full[mask]
-            if residual.abs().max() > 1e-4 * (1 + full[mask].abs().max()):
+            error = residual.abs().max()
+            if error > 1e-4 * (1 + full[mask].abs().max()):
                 raise ValueError(
                     "the energies of the full model are not an affine function of the "
-                    f"raw ones for atomic type {t} (residual {residual.abs().max():.2e})"
+                    f"raw ones for atomic type {t} (residual {error:.2e})"
                 )
         self._scale = scale.float()
         self._shift = shift.float()
@@ -218,7 +232,8 @@ class SPACECalculator(Calculator):
             self._types = torch.tensor(numbers, dtype=torch.int32, device=self.device)
         if (
             self._batch is None
-            or ((positions - self._reference) ** 2).sum(axis=1).max() > (self.skin / 2) ** 2
+            or ((positions - self._reference) ** 2).sum(axis=1).max()
+            > (self.skin / 2) ** 2
         ):
             gpu_positions = self._build(positions)
             if new_types:
@@ -242,7 +257,10 @@ class SPACECalculator(Calculator):
         gpu_positions = torch.tensor(
             positions, dtype=torch.float32, device=self.device, requires_grad=True
         )
-        energies = self._atom_scale * self._raw_energies(gpu_positions) + self._atom_shift
+        energies = (
+            self._atom_scale * self._raw_energies(gpu_positions, self._batch)
+            + self._atom_shift
+        )
         (gradient,) = torch.autograd.grad(energies.sum(), gpu_positions)
         self.results = {
             "energy": energies.detach().double().sum().item(),
