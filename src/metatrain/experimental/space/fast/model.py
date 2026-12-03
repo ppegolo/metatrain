@@ -202,17 +202,22 @@ class FastSPACE(torch.nn.Module):
         # the quadratic and cubic coefficients, which carry little of the value and
         # of the derivative, are stored in half precision with float32 models
         low = torch.float16 if dtype == torch.float32 else dtype
-        c01, c23 = build_pair_radial_table(
-            bm, self.n_r, self.pair_types, torch.float64, torch.float64
-        )
+        pc = bm.precomputer
         self._set_radial_offsets([sum(k_max_l[:l]) for l in range(bm.l_max + 1)])  # noqa: E741
-        layers = [
-            list(t)
-            for t in zip(
-                torch.split(c01, sum(k_max_l), dim=-1),
-                torch.split(c23, sum(k_max_l), dim=-1),
+        # the layers after the first one have their own cutoff, and tables up to it
+        tables = {}
+        for r_cut in self._cutoffs():
+            c01, c23 = build_pair_radial_table(
+                bm, self.n_r, self.pair_types, torch.float64, torch.float64, r_cut
             )
-        ]
+            tables[r_cut] = [
+                list(t)
+                for t in zip(
+                    torch.split(c01, sum(k_max_l), dim=-1),
+                    torch.split(c23, sum(k_max_l), dim=-1),
+                )
+            ]
+        layers = tables[pc.r_cut][:1] + tables[pc.message_r_cut][1:]
         # the weights of the neighbors in the densities of the invariant layer only
         # depend on their type: the densities are computed in low-rank form
         mp = bm.invariant_message_passer
@@ -341,29 +346,38 @@ class FastSPACE(torch.nn.Module):
             pc.r_cut,
             pc.cutoff_width,
         )
-        keep = torch.nonzero(r <= pair_cutoffs).squeeze(1)
-        keep = keep[torch.argsort(centers[keep], stable=True)]
-        centers = centers[keep]
-        neighbors = neighbors[keep]
-
         species = batch["species"]
-        sh, coords = self.edge_features(
-            pc.spherical_harmonics,
-            pc.spliner,
-            vectors[keep],
-            r[keep],
-            pair_cutoffs[keep],
-            pc.lengthscales[species[centers]],
-            pc.lengthscales[species[neighbors]],
-            pc.cutoff_width,
-            self.phi_columns,
-            self.z_min,
-            self.z_inv_span,
-            self._pair_types(species[centers], species[neighbors]),
-            pc.r_cut,
-        )
-        index = EdgeIndex(centers, neighbors, len(batch["positions"]))
-        return index, sh * self.base.initial_scaling, coords
+        edges = []
+        for r_cut in self._cutoffs():
+            cutoffs = pair_cutoffs.clamp(max=r_cut)
+            keep = torch.nonzero(r <= cutoffs).squeeze(1)
+            keep = keep[torch.argsort(centers[keep], stable=True)]
+            edge_centers = centers[keep]
+            edge_neighbors = neighbors[keep]
+            sh, coords = self.edge_features(
+                pc.spherical_harmonics,
+                pc.spliner,
+                vectors[keep],
+                r[keep],
+                cutoffs[keep],
+                pc.lengthscales[species[edge_centers]],
+                pc.lengthscales[species[edge_neighbors]],
+                pc.cutoff_width,
+                self.phi_columns,
+                self.z_min,
+                self.z_inv_span,
+                self._pair_types(species[edge_centers], species[edge_neighbors]),
+                r_cut,
+            )
+            index = EdgeIndex(edge_centers, edge_neighbors, len(batch["positions"]))
+            edges.append((index, sh * self.base.initial_scaling, coords))
+        return edges
+
+    def _cutoffs(self) -> List[float]:
+        """The cutoffs of the edges of the first layer and, if different, of the
+        following ones."""
+        pc = self.base.precomputer
+        return list(dict.fromkeys([pc.r_cut, pc.message_r_cut]))
 
     def forward(
         self, batch: Dict[str, torch.Tensor], outputs_to_take_gradients_of: List[str]
@@ -379,7 +393,7 @@ class FastSPACE(torch.nn.Module):
             return self._graphed_outputs(batch)
         batch = dict(batch)
         batch.update(zip(_PAIRS, self._sorted_pairs(batch)))
-        return self._outputs(batch["species"], *self.precompute(batch))
+        return self._outputs(batch["species"], self.precompute(batch))
 
     def _sorted_pairs(self, batch: Dict[str, torch.Tensor], pad: int = 0):
         """The pair tensors of the batch (``_PAIRS``) sorted by center, as the kernels
@@ -449,44 +463,49 @@ class FastSPACE(torch.nn.Module):
         """The outputs of ``forward`` from the pairs of ``padded_pairs``, in operations
         whose shapes only depend on the size bucket and that do not synchronize with
         the device, as CUDA graphs need."""
-        index, sh, coords = self._all_pairs_edges(
+        edges = self._all_pairs_edges(
             positions, cells, shifts, centers, neighbors, structures, species
         )
-        return self._outputs(species, index, sh, coords)
+        return self._outputs(species, edges)
 
     def _all_pairs_edges(self, positions, cells, shifts, centers, neighbors, structures, species):
         """Edge index, spherical harmonics and radial coordinates with one edge per
-        candidate pair; pairs with center ``len(species)`` are padding."""
+        candidate pair, for each of the cutoffs of the layers; pairs with center
+        ``len(species)`` are padding."""
         pc = self.base.precomputer
         n_atoms = len(species)
         vectors, r, pair_cutoffs = self.pair_geometry(
             positions, cells, shifts, centers, neighbors, structures, n_atoms,
             pc.num_neighbors_adaptive, pc.r_cut, pc.cutoff_width,
         )
-        # the pairs come sorted by center: moving the rejected ones after the others
-        # keeps the edges sorted
-        rejected = (centers >= n_atoms) | (r > pair_cutoffs)
-        order = torch.argsort(rejected, stable=True)
-        keys = torch.where(rejected, n_atoms, centers)
-        index = EdgeIndex(keys[order], neighbors[order], n_atoms)
         spliner = pc.spliner
-        sh, coords = EdgeFeatures.apply(
-            vectors,
-            pair_cutoffs,
-            order,
-            index.centers.clamp(max=n_atoms - 1),
-            index.neighbors,
-            index.segments,
-            species,
-            pc.lengthscales,
-            (spliner.spline_values, spliner.spline_derivatives, self.spline_step),
-            self.edge_radial,
-            self.sh_scale,
-            self.base.l_max,
-            pc.cutoff_width,
-            (self.type_index, len(self.pair_types), pc.r_cut) if self.pair else None,
-        )
-        return index, sh, coords
+        edges = []
+        for r_cut in self._cutoffs():
+            # the pairs come sorted by center: moving the rejected ones after the
+            # others keeps the edges sorted
+            cutoffs = pair_cutoffs.clamp(max=r_cut)
+            rejected = (centers >= n_atoms) | (r > cutoffs)
+            order = torch.argsort(rejected, stable=True)
+            keys = torch.where(rejected, n_atoms, centers)
+            index = EdgeIndex(keys[order], neighbors[order], n_atoms)
+            sh, coords = EdgeFeatures.apply(
+                vectors,
+                cutoffs,
+                order,
+                index.centers.clamp(max=n_atoms - 1),
+                index.neighbors,
+                index.segments,
+                species,
+                pc.lengthscales,
+                (spliner.spline_values, spliner.spline_derivatives, self.spline_step),
+                self.edge_radial,
+                self.sh_scale,
+                self.base.l_max,
+                pc.cutoff_width,
+                (self.type_index, len(self.pair_types), r_cut) if self.pair else None,
+            )
+            edges.append((index, sh, coords))
+        return edges
 
     def _pair_types(self, center_types, neighbor_types) -> Optional[torch.Tensor]:
         """Index of the pair of atomic types of each edge, with a fixed cutoff."""
@@ -496,8 +515,9 @@ class FastSPACE(torch.nn.Module):
         index = self.type_index[center_types] * n_types + self.type_index[neighbor_types]
         return index.to(self.sh_scale.dtype)
 
-    def _outputs(self, species, index: EdgeIndex, sh, coords):
+    def _outputs(self, species, edges):
         bm = self.base
+        index, sh, coords = edges[0]
 
         # first, invariant, message passing layer
         mp = bm.invariant_message_passer
@@ -524,6 +544,7 @@ class FastSPACE(torch.nn.Module):
         features, h = self._node_update(0, features, None)
 
         Us = [bm.U_dict[g.padded_l].contiguous() for g in self.groups]
+        index, sh, coords = edges[-1]
         for layer in range(1, len(self.message_weights) + 1):
             pooled = EquivariantMessage.apply(
                 self.groups,

@@ -674,6 +674,8 @@ class TrainingModel(torch.nn.Module):
         s = _cutoff(r, pair_cutoffs, pc.cutoff_width)
         if not pc.cutoff_after_mlp:
             phi = phi * s.unsqueeze(1)
+        # cutoff of the layers after the first one
+        s = [s, _cutoff(r, pair_cutoffs.clamp(max=pc.message_r_cut), pc.cutoff_width)]
         sh = spherical_harmonics(vectors, pc.spherical_harmonics.F, self.module.l_max)
         return graph, sh, list(torch.split(phi, pc.n_max_l, dim=1)), x, s
 
@@ -708,11 +710,12 @@ class TrainingModel(torch.nn.Module):
         self,
         radial_basis: List[torch.Tensor],
         x: torch.Tensor,
-        s: torch.Tensor,
+        s: List[torch.Tensor],
         partition: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ):
         """The outputs of the radial MLPs of all layers, [E, k_l] for each layer and
-        l: from per-step tables, a cubic in z for the l with a single basis function, a
+        l, with ``s`` the cutoff values of the first layer and of the following ones:
+        from per-step tables, a cubic in z for the l with a single basis function, a
         cubic in x for the others at s = 1, and from the MLPs for the others at s < 1."""
         bm = self.module
         mlps = [bm.invariant_message_passer.radial_basis_mlp] + [
@@ -724,7 +727,7 @@ class TrainingModel(torch.nn.Module):
         if bm.precomputer.cutoff_after_mlp:
             # s MLP_l(phi_l(x)), zero for x >= X_MAX, from tables in x
             q = x * ((self.n_x - 1) / X_MAX)
-            factor = torch.where(x < X_MAX, s, 0.0).unsqueeze(1)
+            factors = [torch.where(x < X_MAX, s_k, 0.0).unsqueeze(1) for s_k in s]
             for l, (u, du) in enumerate(self._grids(x.device)):  # noqa: E741
                 table = _radial_table(
                     [mlp.radial_mlps[str(l)] for mlp in mlps], u, du
@@ -732,8 +735,9 @@ class TrainingModel(torch.nn.Module):
                 width = table.shape[-1] // len(mlps)
                 for k in range(len(mlps)):
                     columns = table[:, :, k * width : (k + 1) * width]
-                    radial[k].append(_evaluate_table(columns, q) * factor)
+                    radial[k].append(_evaluate_table(columns, q) * factors[min(k, 1)])
             return radial
+        s = s[0]
         if partition is None:
             bulk = torch.nonzero((s == 1.0) & (x < X_MAX)).squeeze(1)
             shell = torch.nonzero((s != 1.0) | (x >= X_MAX)).squeeze(1)

@@ -99,6 +99,18 @@ def model_update_v5_v6(checkpoint: dict) -> None:
     checkpoint["model_data"]["model_hypers"]["radial_basis"]["cutoff_after_mlp"] = False
 
 
+def model_update_v6_v7(checkpoint: dict) -> None:
+    """
+    Update model checkpoint from version 6 to version 7.
+
+    Adds the ``message_cutoff`` hyperparameter, with all layers at ``cutoff``, as
+    before.
+
+    :param checkpoint: The checkpoint to update.
+    """
+    checkpoint["model_data"]["model_hypers"]["message_cutoff"] = None
+
+
 #############################
 # TRAINER ###################
 #############################
@@ -163,3 +175,4 @@ def trainer_update_v5_v6(checkpoint: dict) -> None:
     :param checkpoint: The checkpoint to update.
     """
     checkpoint["train_hypers"]["fast_training"] = False
+
