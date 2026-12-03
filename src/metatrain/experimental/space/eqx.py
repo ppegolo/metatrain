@@ -376,7 +376,7 @@ class EqxMLPRadialBasis(eqx.Module):
     mlps: list  # List[List[Tuple[EqxLinear, bool]]]
     l_max: int = eqx.field(static=True)
 
-    def __call__(self, radial_basis_list):
+    def __call__(self, radial_basis_list, cutoff=None):
         result = []
         for l, layers in enumerate(self.mlps):  # noqa: E741
             x = radial_basis_list[l]
@@ -384,6 +384,8 @@ class EqxMLPRadialBasis(eqx.Module):
                 x = linear(x)
                 if apply_silu:
                     x = jax.nn.silu(x)
+            if cutoff is not None:
+                x = x * cutoff[:, None]
             result.append(x)
         return result
 
@@ -406,8 +408,9 @@ class EqxInvariantMessagePasser(eqx.Module):
         neighbors,
         n_atoms,
         initial_center_embedding,
+        cutoff=None,
     ):
-        radial_basis = self.radial_basis_mlp(radial_basis)
+        radial_basis = self.radial_basis_mlp(radial_basis, cutoff)
 
         # RMSNorm over k_max_l[0] features
         center_emb = initial_center_embedding
@@ -492,13 +495,14 @@ class EqxEquivariantMessagePasser(eqx.Module):
         features,
         U_dict,
         n_atoms,
+        cutoff=None,
     ):
         n_atoms_val = n_atoms
         features_in = features
         features = self.rmsnorm(features)
         features = self.linear_in(features)
 
-        radial_basis = self.radial_basis_mlp(radial_basis)
+        radial_basis = self.radial_basis_mlp(radial_basis, cutoff)
 
         # Build vector expansion in uncoupled basis
         vector_expansion = [
@@ -576,7 +580,9 @@ class EqxSPACE(eqx.Module):
     padded_l_list: tuple = eqx.field(static=True)
     n_max_l: tuple = eqx.field(static=True)
     r_cut: float = eqx.field(static=True)
+    message_r_cut: float = eqx.field(static=True)
     cutoff_width: float = eqx.field(static=True)
+    cutoff_after_mlp: bool = eqx.field(static=True)
     num_neighbors_adaptive: Optional[float] = eqx.field(static=True)
     atomic_types: tuple = eqx.field(static=True)
 
@@ -694,9 +700,18 @@ class EqxSPACE(eqx.Module):
             0.0,
         )
         cutoff_mul = _cutoff_func(r_filt, pair_cutoffs_filt, self.cutoff_width)
+        message_cutoff_mul = _cutoff_func(
+            r_filt,
+            jnp.minimum(pair_cutoffs_filt, self.message_r_cut),
+            self.cutoff_width,
+        )
         if pair_mask_filt is not None:
             cutoff_mul = cutoff_mul * pair_mask_filt.astype(cutoff_mul.dtype)
-        radial_functions = radial_functions * cutoff_mul[:, None]
+            message_cutoff_mul = message_cutoff_mul * pair_mask_filt.astype(
+                cutoff_mul.dtype
+            )
+        if not self.cutoff_after_mlp:
+            radial_functions = radial_functions * cutoff_mul[:, None]
 
         # Split radial functions by l
         radial_basis = []
@@ -705,7 +720,9 @@ class EqxSPACE(eqx.Module):
             radial_basis.append(radial_functions[:, offset : offset + n])
             offset += n
 
-        return spherical_harmonics, radial_basis
+        if not self.cutoff_after_mlp:
+            return spherical_harmonics, radial_basis, None, None
+        return spherical_harmonics, radial_basis, cutoff_mul, message_cutoff_mul
 
     def _get_U_dict(self, dtype):
         """Return U_dict as {padded_l: array} in the requested dtype."""
@@ -749,7 +766,7 @@ class EqxSPACE(eqx.Module):
         dtype = positions.dtype
         U_dict = self._get_U_dict(dtype)
 
-        spherical_harmonics, radial_basis = self._precompute(
+        spherical_harmonics, radial_basis, cutoff, message_cutoff = self._precompute(
             positions,
             cells,
             cell_shifts_full,
@@ -783,6 +800,7 @@ class EqxSPACE(eqx.Module):
             neighbor_indices_filt,
             n_atoms,
             element_embedding,
+            cutoff,
         )
 
         # Convert to uncoupled basis
@@ -815,6 +833,7 @@ class EqxSPACE(eqx.Module):
                 features,
                 U_dict,
                 n_atoms,
+                message_cutoff,
             )
             features = gen_cg(
                 features,
@@ -1059,16 +1078,22 @@ def load_from_checkpoint(ckpt_path: str) -> "EqxSPACE":
     import metatensor.torch as mts
     import torch
 
+    from metatrain.utils.io import upgrade_checkpoint
+
     # ---- load checkpoint ----
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     # Handle both flat checkpoints and nested (wrapped_model_checkpoint) format
     if "wrapped_model_checkpoint" in ckpt:
         ckpt = ckpt["wrapped_model_checkpoint"]
+    if "core" in ckpt:
+        raise NotImplementedError(
+            "the JAX port reads the scaler and the composition weights from the model "
+            "state dict, and can not load checkpoints that store them separately"
+        )
+    ckpt = upgrade_checkpoint(ckpt)
     sd = ckpt["best_model_state_dict"]
     hypers = dict(ckpt["model_data"]["model_hypers"])  # mutable copy
     dataset_info = ckpt["model_data"]["dataset_info"]
-    if hypers.get("message_cutoff") is not None:
-        raise NotImplementedError("the JAX port does not support message_cutoff")
 
     # Normalize hyperparameter names that were renamed between versions
     if (
@@ -1253,7 +1278,13 @@ def load_from_checkpoint(ckpt_path: str) -> "EqxSPACE":
         padded_l_list=tuple(padded_l_list),
         n_max_l=tuple(n_max_l),
         r_cut=float(hypers["cutoff"]),
+        message_r_cut=float(
+            hypers["cutoff"]
+            if hypers["message_cutoff"] is None
+            else hypers["message_cutoff"]
+        ),
         cutoff_width=float(hypers["cutoff_width"]),
+        cutoff_after_mlp=bool(hypers["radial_basis"]["cutoff_after_mlp"]),
         num_neighbors_adaptive=(
             float(hypers["num_neighbors_adaptive"])
             if hypers["num_neighbors_adaptive"] is not None
