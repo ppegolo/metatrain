@@ -138,10 +138,15 @@ def build_radial_table_1d(base_model, n_z: int):
 
 @torch.no_grad()
 def build_pair_radial_table(
-    base_model, n_r: int, atomic_types: List[int], dtype: torch.dtype, low: torch.dtype
+    base_model,
+    n_r: int,
+    atomic_types: List[int],
+    dtype: torch.dtype,
+    low: torch.dtype,
+    r_cut: float,
 ):
-    """For a fixed cutoff, where x and s depend only on the distance r and the
-    atomic types of the pair, tabulate g and its derivative on a uniform grid in
+    """For a fixed cutoff ``r_cut``, where x and s depend only on the distance r and
+    the atomic types of the pair, tabulate g and its derivative on a uniform grid in
     t = r / r_cut over [0, 1], for each ordered pair of ``atomic_types``, in float64,
     and return their cubic coefficients (``cubic_coefficients``), (c0, c1) in
     ``dtype`` and (c2, c3) in ``low``.
@@ -155,7 +160,7 @@ def build_pair_radial_table(
     pc = base_model.precomputer
     device = pc.lengthscales.device
     g = _radial_function(base_model)
-    r = torch.linspace(0.0, pc.r_cut, n_r, dtype=torch.float64, device=device)
+    r = torch.linspace(0.0, r_cut, n_r, dtype=torch.float64, device=device)
     c01, c23 = [], []
     for a in atomic_types:
         for b in atomic_types:
@@ -163,10 +168,10 @@ def build_pair_radial_table(
 
             def h(r, scale=scale):
                 x = r / scale
-                value = g(x.clamp(max=X_MAX - 1e-9), _cutoff(r, pc.r_cut, pc.cutoff_width))
+                value = g(x.clamp(max=X_MAX - 1e-9), _cutoff(r, r_cut, pc.cutoff_width))
                 return torch.where((x < X_MAX).unsqueeze(1), value, 0.0)
 
-            f, f_t = jvp(h, (r,), (torch.full_like(r, pc.r_cut),))
+            f, f_t = jvp(h, (r,), (torch.full_like(r, r_cut),))
             t01, t23 = cubic_coefficients(torch.stack([f, f_t], dim=1))
             c01.append(t01.to(dtype))
             c23.append(t23.to(low))

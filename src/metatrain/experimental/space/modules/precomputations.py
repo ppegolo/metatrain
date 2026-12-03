@@ -1,4 +1,5 @@
 from math import factorial
+from typing import Optional
 
 import numpy as np
 import torch
@@ -13,7 +14,8 @@ class Precomputer(torch.nn.Module):
     """Precomputes quantities shared across all message-passing steps.
 
     This includes spherical harmonics, radial basis functions (with the cutoff
-    function, unless ``cutoff_after_mlp``, in which case it is returned separately),
+    function, unless ``cutoff_after_mlp``, in which case it is returned separately,
+    for the first layer and for the following ones),
     and optionally adaptive cutoffs for neighbor selection.
     """
 
@@ -27,9 +29,23 @@ class Precomputer(torch.nn.Module):
         use_sphericart,
         num_neighbors_adaptive,
         cutoff_after_mlp: bool = False,
+        message_cutoff: Optional[float] = None,
     ):
         super().__init__()
         self.cutoff_after_mlp = cutoff_after_mlp
+        if message_cutoff is not None:
+            if num_neighbors_adaptive is not None or not cutoff_after_mlp:
+                raise ValueError(
+                    "message_cutoff requires a fixed cutoff (num_neighbors_adaptive "
+                    "set to null) and radial_basis.cutoff_after_mlp set to true"
+                )
+            if message_cutoff > cutoff:
+                raise ValueError(
+                    f"message_cutoff ({message_cutoff}) cannot be larger than cutoff "
+                    f"({cutoff})"
+                )
+        # cutoff of the layers after the first one
+        self.message_r_cut = float(cutoff if message_cutoff is None else message_cutoff)
 
         self.n_max_l, self.spliner = get_physical_basis_spliner(
             max_eigenvalue, cutoff, normalize=True
@@ -145,6 +161,11 @@ class Precomputer(torch.nn.Module):
         if not self.cutoff_after_mlp:
             radial_functions = radial_functions * cutoff_multiplier.unsqueeze(1)
         radial_basis = torch.split(radial_functions, self.n_max_l, dim=1)
+        message_cutoff_multiplier = cutoff_multiplier
+        if self.message_r_cut < self.r_cut:
+            message_cutoff_multiplier = cutoff_func(
+                r, self.message_r_cut * torch.ones_like(r), self.cutoff_width
+            )
 
         return (
             center_indices,
@@ -154,6 +175,7 @@ class Precomputer(torch.nn.Module):
             spherical_harmonics,
             radial_basis,
             cutoff_multiplier,
+            message_cutoff_multiplier,
         )
 
 

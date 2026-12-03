@@ -71,6 +71,7 @@ class BaseModel(torch.nn.Module):
             use_sphericart=hypers["use_sphericart"],
             num_neighbors_adaptive=hypers["num_neighbors_adaptive"],
             cutoff_after_mlp=hypers["radial_basis"]["cutoff_after_mlp"],
+            message_cutoff=hypers["message_cutoff"],
         )
 
         # representation sizes
@@ -210,6 +211,7 @@ class BaseModel(torch.nn.Module):
             spherical_harmonics,
             radial_basis,
             cutoff_multiplier,
+            message_cutoff_multiplier,
         ) = self.precomputer(
             positions=batch["positions"],
             cells=batch["cells"],
@@ -222,6 +224,9 @@ class BaseModel(torch.nn.Module):
         )
         cutoff: Optional[torch.Tensor] = (
             cutoff_multiplier if self.precomputer.cutoff_after_mlp else None
+        )
+        message_cutoff: Optional[torch.Tensor] = (
+            message_cutoff_multiplier if self.precomputer.cutoff_after_mlp else None
         )
         batch["center_indices"] = center_indices
         batch["neighbor_indices"] = neighbor_indices
@@ -273,7 +278,7 @@ class BaseModel(torch.nn.Module):
                 batch["neighbor_indices"],
                 features,
                 self.U_dict,
-                cutoff,
+                message_cutoff,
             )
             features = generalized_cg_iterator(features, self.U_dict)
 

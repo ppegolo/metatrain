@@ -1067,6 +1067,8 @@ def load_from_checkpoint(ckpt_path: str) -> "EqxSPACE":
     sd = ckpt["best_model_state_dict"]
     hypers = dict(ckpt["model_data"]["model_hypers"])  # mutable copy
     dataset_info = ckpt["model_data"]["dataset_info"]
+    if hypers.get("message_cutoff") is not None:
+        raise NotImplementedError("the JAX port does not support message_cutoff")
 
     # Normalize hyperparameter names that were renamed between versions
     if (

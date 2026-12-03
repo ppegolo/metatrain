@@ -166,6 +166,15 @@ class ModelHypers(TypedDict):
     to faster models.
     """
 
+    message_cutoff: Optional[float] = None
+    """Cutoff radius of the GNN layers after the first one, if shorter than ``cutoff``.
+
+    The first layer gathers the neighbors within ``cutoff``; the later, more
+    expensive, ones only exchange messages within this radius. None uses ``cutoff``
+    for all layers. This needs a fixed cutoff (``num_neighbors_adaptive`` set to None)
+    and ``radial_basis.cutoff_after_mlp``.
+    """
+
     num_neighbors_adaptive: Optional[int] = 16
     """Target number of neighbors for the adaptive cutoff scheme.
 
