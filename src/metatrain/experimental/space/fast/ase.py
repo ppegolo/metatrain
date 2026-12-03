@@ -1,0 +1,251 @@
+"""ASE calculator running a trained SPACE model on the fast inference path, for
+molecular dynamics.
+
+The neighbor list is computed on the GPU with a skin, and only rebuilt when an atom
+moved by more than half the skin since the last build; in between, a step replays one
+CUDA graph that takes the positions to the energy and the forces, without building
+metatomic Systems or TensorMaps. The scaler and additive (composition) models of the
+checkpoint act on the energy of each atom as an affine function of its atomic type,
+fitted against the full model whenever the atomic types change.
+"""
+
+from typing import Dict, Optional
+
+import numpy as np
+import torch
+import vesin.metatomic
+from ase.calculators.calculator import Calculator, all_changes
+from metatomic.torch import ModelOutput, NeighborListOptions, System
+
+from .model import make_fast
+
+
+class SPACECalculator(Calculator):
+    """Energy and forces of a SPACE checkpoint on the fast path.
+
+    :param checkpoint: path to a metatrain checkpoint of a SPACE model
+    :param skin: extra distance (Å) of the neighbor list, rebuilt when an atom moved
+        by more than ``skin / 2``
+    :param device: torch device
+    :param make_fast_options: keyword arguments of
+        :py:func:`metatrain.experimental.space.fast.model.make_fast`, which default to
+        ``compile=True`` and ``cuda_graphs=True``; ``cuda_graphs`` here captures the
+        whole step, from the positions to the energy and the forces, in one CUDA graph
+    :param kwargs: keyword arguments of the ASE ``Calculator``
+    """
+
+    implemented_properties = ["energy", "energies", "forces"]
+
+    def __init__(
+        self,
+        checkpoint: str,
+        skin: float = 1.0,
+        device: str = "cuda",
+        make_fast_options: Optional[Dict] = None,
+        **kwargs,
+    ):
+        super().__init__(**kwargs)
+        from metatrain.utils.io import model_from_checkpoint
+
+        self.device = torch.device(device)
+        loaded = torch.load(checkpoint, map_location="cpu", weights_only=False)
+        self.model = model_from_checkpoint(loaded, "export").float().to(self.device)
+        self.model.eval()
+        self.options: NeighborListOptions = self.model.requested_neighbor_lists()[0]
+        self.skin = skin
+        options = {"compile": True, "cuda_graphs": True}
+        options.update(make_fast_options or {})
+        # the graph is the one of the calculator, which includes the gradient
+        self.cuda_graphs = options.pop("cuda_graphs")
+        make_fast(self.model.core, **options).to(self.device)
+        self.fast = self.model.core.module
+        self.nl = vesin.metatomic.NeighborList(
+            NeighborListOptions(
+                cutoff=self.options.cutoff + skin,
+                full_list=self.options.full_list,
+                strict=False,
+            ),
+            length_unit="angstrom",
+        )
+        self._batch: Optional[Dict[str, torch.Tensor]] = None
+        self._reference: Optional[np.ndarray] = None
+        # per size bucket of the pairs: CUDA graph, its inputs (positions, cell, pairs)
+        # and its outputs (forces followed by the energy, energies of the atoms)
+        self._graphs: Dict[tuple, tuple] = {}
+        self._graph: Optional[tuple] = None
+        # atomic numbers, cell and periodicity of the last system, and their tensors
+        self._key = None
+        self._types: Optional[torch.Tensor] = None
+        self._cell: Optional[torch.Tensor] = None
+        self._pbc: Optional[torch.Tensor] = None
+        # energy of each atom = scale[type] * raw energy + shift[type]
+        self._scale: Optional[torch.Tensor] = None
+        self._shift: Optional[torch.Tensor] = None
+        self._atom_scale: Optional[torch.Tensor] = None
+        self._atom_shift: Optional[torch.Tensor] = None
+        self.n_builds = 0
+
+    def _system(self, positions, types, cell, pbc) -> System:
+        return System(types=types, positions=positions, cell=cell, pbc=pbc)
+
+    def _build(self, positions: np.ndarray):
+        """Neighbor list with the skin, and the batch of the model."""
+        gpu_positions = torch.tensor(positions, dtype=torch.float32, device=self.device)
+        neighbors = self.nl.compute(
+            self._system(gpu_positions, self._types, self._cell, self._pbc)
+        )
+        self._batch = self._batch_of(neighbors.samples.values, self._types, self._cell)
+        self._reference = positions.copy()
+        self.n_builds += 1
+        return gpu_positions
+
+    def _load_graph(self, positions):
+        """Give the pairs of the batch to the graph of their size bucket, captured
+        here if it is new."""
+        key, pairs = self.fast.padded_pairs(self._batch)
+        if key not in self._graphs:
+            # at most two graphs, each with the memory of a whole step, are kept
+            for other in list(self._graphs)[:-1]:
+                del self._graphs[other]
+            self._graphs[key] = self._capture(positions, [p.clone() for p in pairs])
+        else:
+            _, _, cell, static, _, _ = self._graphs[key]
+            cell.copy_(self._cell)
+            for old, new in zip(static, pairs):
+                old.copy_(new)
+        self.fast.pairs_cache = None
+        self._graph = self._graphs[key]
+
+    def _capture(self, positions, pairs):
+        centers, neighbors, shifts, structures = pairs
+        static_positions = positions.clone().requires_grad_(True)
+        cell = self._cell.clone()
+
+        def run():
+            raw = self.fast.padded_outputs(
+                static_positions, cell.unsqueeze(0), shifts, centers, neighbors, structures,
+                self._types,
+            )["energy"][0].reshape(len(self._types))
+            energies = self._atom_scale * raw + self._atom_shift
+            (gradient,) = torch.autograd.grad(energies.sum(), static_positions)
+            energies = energies.detach().double()
+            forces = -gradient.double().reshape(-1)
+            return torch.cat([forces, energies.sum().reshape(1)]), energies
+
+        for _ in range(3):
+            run()
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out, energies = run()
+        return graph, static_positions, cell, pairs, out, energies
+
+    def _batch_of(self, samples, types, cell) -> Dict[str, torch.Tensor]:
+        """The batch of the model, without positions, for the neighbor pairs ``samples``
+        (center, neighbor, cell shift)."""
+        samples = samples[torch.argsort(samples[:, 0], stable=True)]
+        n = len(types)
+        n_pairs = len(samples)
+        zeros_atoms = torch.zeros(n, dtype=torch.int32, device=self.device)
+        return {
+            "cells": cell.unsqueeze(0),
+            "species": types,
+            "n_atoms": torch.tensor([n], dtype=torch.int32, device=self.device),
+            "cell_shifts": samples[:, 2:],
+            "centers": torch.arange(n, dtype=torch.int32, device=self.device),
+            "center_indices": samples[:, 0],
+            "neighbor_indices": samples[:, 1],
+            "structure_centers": zeros_atoms,
+            "structure_pairs": torch.zeros(n_pairs, dtype=torch.int32, device=self.device),
+            "structure_offsets": torch.zeros(1, dtype=torch.int32, device=self.device),
+        }
+
+    def _raw_energies(self, positions, batch=None) -> torch.Tensor:
+        batch = dict(self._batch if batch is None else batch)
+        batch["positions"] = positions
+        predictions = self.fast(batch, ["energy"])
+        return predictions["energy"][0].reshape(len(positions))
+
+    def _fit_affine(self, positions, types, cell, pbc):
+        """Per-type scale and shift from the raw energies of the atoms to the ones of
+        the full model (scaler and additive models included)."""
+        positions = positions.detach().clone().requires_grad_(True)
+        # both from the same neighbor list, so that they only differ by the scaler and
+        # additive models
+        system = self._system(positions, types, cell, pbc)
+        exact = vesin.metatomic.NeighborList(self.options, length_unit="angstrom")
+        neighbors = exact.compute(system)
+        system.add_neighbor_list(self.options, neighbors)
+        full = self.model(
+            [system], {"energy": ModelOutput(sample_kind="atom", unit="eV")}
+        )["energy"].block().values.reshape(-1).detach().double()
+        batch = self._batch_of(neighbors.samples.values, types, cell)
+        raw = self._raw_energies(positions, batch).detach().double()
+        n_types = int(types.max()) + 1
+        scale = torch.ones(n_types, dtype=torch.float64, device=self.device)
+        shift = torch.zeros(n_types, dtype=torch.float64, device=self.device)
+        for t in torch.unique(types).tolist():
+            mask = types == t
+            A = torch.stack([raw[mask], torch.ones_like(raw[mask])], dim=1)
+            solution = torch.linalg.lstsq(A, full[mask].unsqueeze(1)).solution
+            scale[t], shift[t] = solution[0, 0], solution[1, 0]
+            residual = (A @ solution).squeeze(1) - full[mask]
+            if residual.abs().max() > 1e-4 * (1 + full[mask].abs().max()):
+                raise ValueError(
+                    "the energies of the full model are not an affine function of the "
+                    f"raw ones for atomic type {t} (residual {residual.abs().max():.2e})"
+                )
+        self._scale = scale.float()
+        self._shift = shift.float()
+
+    def calculate(self, atoms=None, properties=None, system_changes=all_changes):
+        super().calculate(atoms, properties, system_changes)
+        numbers, cell, pbc = self.atoms.numbers, self.atoms.cell.array, self.atoms.pbc
+        positions = self.atoms.positions
+        new_types = self._key is None or not np.array_equal(numbers, self._key[0])
+        if (
+            new_types
+            or not np.allclose(cell, self._key[1], rtol=0.0, atol=1e-10)
+            or not np.array_equal(pbc, self._key[2])
+        ):
+            self._batch = None
+            self._key = (numbers.copy(), cell.copy(), pbc.copy())
+            self._cell = torch.tensor(cell, dtype=torch.float32, device=self.device)
+            self._pbc = torch.tensor(pbc, device=self.device)
+        if new_types:
+            # the graphs read the types, and the scale and shift of the atoms
+            self._graphs = {}
+            self._types = torch.tensor(numbers, dtype=torch.int32, device=self.device)
+        if (
+            self._batch is None
+            or ((positions - self._reference) ** 2).sum(axis=1).max() > (self.skin / 2) ** 2
+        ):
+            gpu_positions = self._build(positions)
+            if new_types:
+                self._fit_affine(gpu_positions, self._types, self._cell, self._pbc)
+                self._atom_scale = self._scale[self._types]
+                self._atom_shift = self._shift[self._types]
+            if self.cuda_graphs:
+                self._load_graph(gpu_positions)
+
+        if self.cuda_graphs:
+            graph, static_positions, _, _, out, energies = self._graph
+            with torch.no_grad():
+                static_positions.copy_(torch.from_numpy(positions))
+            graph.replay()
+            out = out.cpu().numpy()
+            self.results = {"energy": float(out[-1]), "forces": out[:-1].reshape(-1, 3)}
+            if properties is not None and "energies" in properties:
+                self.results["energies"] = energies.cpu().numpy()
+            return
+
+        gpu_positions = torch.tensor(
+            positions, dtype=torch.float32, device=self.device, requires_grad=True
+        )
+        energies = self._atom_scale * self._raw_energies(gpu_positions) + self._atom_shift
+        (gradient,) = torch.autograd.grad(energies.sum(), gpu_positions)
+        self.results = {
+            "energy": energies.detach().double().sum().item(),
+            "energies": energies.detach().double().cpu().numpy(),
+            "forces": -gradient.double().cpu().numpy(),
+        }
