@@ -11,12 +11,12 @@ over the d x d components of each channel, and the RMSNorm weights and all const
 factors are folded into W_in [K, K2] and W_out [K2, K]. The kernel computes r^2 and
 the tensor product in one pass, and the residual is added by the second GEMM.
 
-In float32, the features and the weights of a chain of iterations are stored in
-float16: the matrix products run on tensor cores, accumulating in float32, and the
-kernels compute in float32.
+With float16 weights, the float32 features of a chain of iterations are stored in
+float16 too: the matrix products run on tensor cores, accumulating in float32, and
+the kernels compute in float32.
 
 The linear layers around the message passing, ``NormLinear`` and ``ResidualLinear``,
-are single GEMMs too, with their operands rounded to TF32 in float32.
+are single GEMMs too, with their operands optionally rounded to TF32 in float32.
 """
 
 import contextlib
@@ -205,15 +205,15 @@ class CGChain(torch.autograd.Function):
     """The iterations ``Y = X + r^2 (U U) @ W_out`` with ``U = X @ W_in``, applied in
     turn to X [N, d, d, K] for the ``weights`` (W_in, W_out, eps) of each of them.
 
-    Float32 features run through the chain in float16, with float16 weights. The
-    weights are frozen, so only the gradient with respect to X is returned; it also
-    runs in float16, scaled to bring its largest element to 16. The backward pass
-    recomputes U from the saved inputs of the iterations."""
+    With float16 weights, float32 features run through the chain in float16. The
+    weights are frozen, so only the gradient with respect to X is returned; it then
+    also runs in float16, scaled to bring its largest element to 16. The backward
+    pass recomputes U from the saved inputs of the iterations."""
 
     @staticmethod
     def forward(ctx, X, weights: List[Tuple[torch.Tensor, torch.Tensor, float]]):
         N, d, _, K = X.shape
-        half = X.dtype == torch.float32
+        half = len(weights) > 0 and weights[0][0].dtype == torch.float16
         if half:
             x = X.to(torch.float16, memory_format=torch.contiguous_format)
         else:
@@ -244,13 +244,13 @@ class CGChain(torch.autograd.Function):
             y.view(-1, K).addmm_(P, W_out)
             inputs.append(x)
             x = y
-        ctx.inputs, ctx.weights = inputs, weights
+        ctx.inputs, ctx.weights, ctx.half = inputs, weights, half
         return x.float() if half else x
 
     @staticmethod
     def backward(ctx, G):
         N, d, _, K = G.shape
-        half = G.dtype == torch.float32
+        half = ctx.half
         G = G.contiguous()
         if half:
             scale = 16.0 / (torch.linalg.vector_norm(G, float("inf")) + 1e-30).reshape(
@@ -292,11 +292,11 @@ class CGChain(torch.autograd.Function):
 
 
 @contextlib.contextmanager
-def _tensor_cores():
-    """float32 matrix products on tensor cores: operands rounded to TF32 (10 bits of
-    mantissa), accumulated in float32."""
+def _tensor_cores(enabled: bool):
+    """float32 matrix products on tensor cores, if ``enabled``: operands rounded to
+    TF32 (10 bits of mantissa), accumulated in float32."""
     allowed = torch.backends.cuda.matmul.allow_tf32
-    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cuda.matmul.allow_tf32 = enabled
     try:
         yield
     finally:
@@ -370,14 +370,15 @@ def _norm_scale_backward_kernel(
 class NormLinear(torch.autograd.Function):
     """``H = r X @ W`` with ``r = 1 / sqrt(mean(X^2) + eps)`` per atom, for
     X [N, d, d, K]: RMSNorm and linear layer, with the RMSNorm weight and the
-    normalization of the layer folded into the frozen W [K, K2]."""
+    normalization of the layer folded into the frozen W [K, K2]. The matrix products
+    run in TF32 with ``tensor_cores``."""
 
     @staticmethod
-    def forward(ctx, X, W, eps: float):
+    def forward(ctx, X, W, eps: float, tensor_cores: bool):
         N, d, _, K = X.shape
         K2 = W.shape[1]
         X = X.contiguous()
-        with _tensor_cores():
+        with _tensor_cores(tensor_cores):
             H = X.view(-1, K) @ W
         grid, BA, num_warps = _launch(d, N, max(K, K2))
         _norm_scale_kernel[grid](
@@ -395,7 +396,7 @@ class NormLinear(torch.autograd.Function):
         )
         H = H.view(N, d, d, K2)
         ctx.save_for_backward(X, W, H)
-        ctx.eps = eps
+        ctx.eps, ctx.tensor_cores = eps, tensor_cores
         return H
 
     @staticmethod
@@ -404,7 +405,7 @@ class NormLinear(torch.autograd.Function):
         N, d, _, K = X.shape
         K2 = W.shape[1]
         G = G.contiguous()
-        with _tensor_cores():
+        with _tensor_cores(ctx.tensor_cores):
             GX = G.view(-1, K2) @ W.T
         grid, BA, num_warps = _launch(d, N, max(K, K2))
         _norm_scale_backward_kernel[grid](
@@ -422,27 +423,28 @@ class NormLinear(torch.autograd.Function):
             BK2=_next_pow2(K2),
             num_warps=num_warps,
         )
-        return GX.view_as(X), None, None
+        return GX.view_as(X), None, None, None
 
 
 class ResidualLinear(torch.autograd.Function):
-    """``Y = X + P @ W`` over the last dimension, with W [K2, K] frozen."""
+    """``Y = X + P @ W`` over the last dimension, with W [K2, K] frozen. The matrix
+    products run in TF32 with ``tensor_cores``."""
 
     @staticmethod
-    def forward(ctx, X, P, W):
+    def forward(ctx, X, P, W, tensor_cores: bool):
         K2, K = W.shape
-        with _tensor_cores():
+        with _tensor_cores(tensor_cores):
             Y = torch.addmm(X.reshape(-1, K), P.reshape(-1, K2), W)
         ctx.save_for_backward(W)
-        ctx.shape = P.shape
+        ctx.shape, ctx.tensor_cores = P.shape, tensor_cores
         return Y.view(X.shape)
 
     @staticmethod
     def backward(ctx, G):
         (W,) = ctx.saved_tensors
-        with _tensor_cores():
+        with _tensor_cores(ctx.tensor_cores):
             GP = G.reshape(-1, W.shape[1]) @ W.T
-        return G, GP.view(ctx.shape), None
+        return G, GP.view(ctx.shape), None, None
 
 
 @triton.jit

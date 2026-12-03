@@ -62,9 +62,11 @@ class FastSPACE(torch.nn.Module):
         n_r: int = 1024,
         atomic_types: Optional[List[int]] = None,
         max_pair_table_gb: float = 2.0,
+        reduced_precision: bool = True,
     ) -> None:
         super().__init__()
         self.base = base_model
+        self.reduced_precision = reduced_precision
         self.cuda_graphs = cuda_graphs
         self.graphs: Dict[Tuple[int, int, int], Tuple[Any, List[Tuple[str, int]]]] = {}
         self.pair_geometry = _pair_geometry
@@ -197,7 +199,11 @@ class FastSPACE(torch.nn.Module):
     def _pair_table_bytes(self, n_types: int) -> int:
         channels = len(radial_mlps(self.base)) * sum(self.base.k_max_l)
         dtype = next(self.base.parameters()).dtype
-        low = torch.float16 if dtype == torch.float32 else dtype
+        low = (
+            torch.float16
+            if dtype == torch.float32 and self.reduced_precision
+            else dtype
+        )
         per_value = torch.empty(0, dtype=dtype).element_size()
         per_value += torch.empty(0, dtype=low).element_size()
         return n_types**2 * (self.n_r - 1) * 2 * channels * per_value
@@ -214,8 +220,13 @@ class FastSPACE(torch.nn.Module):
         for i, z in enumerate(self.pair_types):
             self.type_index[z] = i
         # the quadratic and cubic coefficients, which carry little of the value and
-        # of the derivative, are stored in half precision with float32 models
-        low = torch.float16 if dtype == torch.float32 else dtype
+        # of the derivative, are stored in half precision with float32 models in
+        # reduced precision
+        low = (
+            torch.float16
+            if dtype == torch.float32 and self.reduced_precision
+            else dtype
+        )
         pc = bm.precomputer
         self._set_radial_offsets([sum(k_max_l[:l]) for l in range(bm.l_max + 1)])  # noqa: E741
         # the layers after the first one have their own cutoff, and tables up to it
@@ -251,7 +262,7 @@ class FastSPACE(torch.nn.Module):
             self.radial_offsets,
             neighbor_weights,
             [w.double().to(device) for w in self.linear_out_weights],
-            1e-6 if dtype == torch.float32 else 1e-13,
+            1e-6 if dtype == torch.float32 and self.reduced_precision else 1e-13,
         )
         layers[0] = [t01, t23]
         self.density_weights = [p.to(dtype).contiguous() for p in projections]
@@ -673,7 +684,7 @@ class FastSPACE(torch.nn.Module):
             for g, weights in enumerate(self.message_weights[block - 1]):
                 if weights is not None:
                     features[g] = ResidualLinear.apply(
-                        features[g], pooled[g], weights[2]
+                        features[g], pooled[g], weights[2], self.reduced_precision
                     )
         main = self.main_group
         if features[main].is_cuda:
@@ -698,7 +709,9 @@ class FastSPACE(torch.nn.Module):
         if block == len(self.message_weights):
             return features, None
         h = [
-            f if weights is None else NormLinear.apply(f, weights[0], weights[1])
+            f
+            if weights is None
+            else NormLinear.apply(f, weights[0], weights[1], self.reduced_precision)
             for f, weights in zip(features, self.message_weights[block], strict=True)
         ]
         return features, h
@@ -707,7 +720,7 @@ class FastSPACE(torch.nn.Module):
         key = (block, group, X.dtype)
         if key not in self.chain_weights:
             weights = [g for w in self.cg_weights[block] if (g := w[group]) is not None]
-            if X.dtype == torch.float32:
+            if X.dtype == torch.float32 and self.reduced_precision:
                 weights = [
                     (w_in.half(), w_out.half(), eps) for w_in, w_out, eps in weights
                 ]
@@ -839,6 +852,7 @@ def make_fast(
     n_r: int = 1024,
     atomic_types: Optional[List[int]] = None,
     max_pair_table_gb: float = 2.0,
+    reduced_precision: bool = True,
 ):
     """Switch a trained SPACE model to the fast inference path, in place.
 
@@ -852,6 +866,12 @@ def make_fast(
     new types appear. When these tables would exceed ``max_pair_table_gb``, and with an
     adaptive cutoff, a single table in (x, s), ``n_u`` by ``n_s`` (n_u defaults to two
     nodes per interval of the basis spline), serves all types, at a ~13% cost in speed.
+
+    With ``reduced_precision``, float32 models run their matrix products on tensor
+    cores, in float16 for the chains of tensor products and in TF32 for the other
+    linear layers, truncate the rank of the density tables and keep the higher-order
+    coefficients of the pair tables in float16: about twice as fast, with a relative
+    error on energies of the order of 1e-4 to 1e-3 instead of the float32 rounding.
     """
     model.requires_grad_(False)
     model.module = FastSPACE(
@@ -864,5 +884,6 @@ def make_fast(
         n_r,
         atomic_types,
         max_pair_table_gb,
+        reduced_precision,
     )
     return model
