@@ -773,7 +773,7 @@ def _process_non_conservative_stress(
     values = block.values  # (n_atoms, 3, 3, n_props)
 
     # Compute volumes
-    volumes = torch.stack([torch.abs(torch.det(system.cell)) for system in systems])
+    volumes = torch.abs(torch.det(torch.stack([system.cell for system in systems])))
     # Zero volume → inf (non-periodic directions have zero cell vectors)
     volumes[volumes == 0.0] = torch.inf
     volumes_per_atom = volumes[system_indices].reshape(-1, 1, 1, 1)
