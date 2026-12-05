@@ -112,3 +112,39 @@ def test_training_model_cuda_graphs(hypers):
             if g.numel() > 0:
                 assert (result[3][name] - g).abs().max() < 1e-10 * g.abs().max(), name
     assert graphed.module.n_captures == 2
+
+
+@pytest.mark.filterwarnings("ignore:The AccumulateGrad node's stream does not match")
+@pytest.mark.parametrize("hypers", ["fixed_cutoff", "cutoff_after_mlp"])
+def test_training_model_cuda_graphs_without_gradients(hypers):
+    dtype = torch.float64
+    hypers = HYPERS[hypers]
+    eager, graphed = (
+        build_model(dtype, seed=3, atomic_types=(1, 8, 22, 38), **hypers).cuda()
+        for _ in range(2)
+    )
+    eager.module = TrainingModel(eager.gradient_model.module)
+    graphed.module = TrainingModel(graphed.gradient_model.module, cuda_graphs=True)
+    outputs = {"energy": ModelOutput(per_atom=True)}
+    batches = [
+        [make_system(water_box(27, seed=k), eager, dtype, "cuda")] for k in range(2)
+    ] + [[make_system(water_box(64, seed=5), eager, dtype, "cuda")]]
+    for systems in batches:
+        results = []
+        for model in [eager, graphed]:
+            model.zero_grad()
+            values = model(systems, outputs)["energy"].block().values
+            (values**2).sum().backward()
+            grads = {
+                n: p.grad.clone()
+                for n, p in model.named_parameters()
+                if p.grad is not None
+            }
+            results.append((values.detach(), grads))
+        (reference, reference_grads), (values, grads) = results
+        # the graphed radial functions come from cubic tables, to ~1e-7 relative
+        assert (values - reference).abs().max() < 1e-6 * reference.abs().max()
+        for name, g in reference_grads.items():
+            if g.count_nonzero() > 0:
+                assert (grads[name] - g).abs().max() < 1e-6 * g.abs().max(), name
+    assert graphed.module.n_captures == 2

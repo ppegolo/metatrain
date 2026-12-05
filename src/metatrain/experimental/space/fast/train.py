@@ -637,8 +637,6 @@ class TrainingModel(torch.nn.Module):
     def forward(
         self, batch: Dict[str, torch.Tensor], outputs_to_take_gradients_of: List[str]
     ) -> Dict[str, Dict[int, torch.Tensor]]:
-        if len(outputs_to_take_gradients_of) == 0:
-            return self._predictions(batch, batch["positions"], batch["cells"])
         if (
             self.cuda_graphs
             and torch.is_grad_enabled()
@@ -646,6 +644,10 @@ class TrainingModel(torch.nn.Module):
             and self.module.precomputer.num_neighbors_adaptive is None
         ):
             return self._graphed(batch, outputs_to_take_gradients_of)
+        if len(outputs_to_take_gradients_of) == 0:
+            return self._predictions(
+                batch, batch["positions"], batch["cells"], tables=False
+            )
         return self._with_gradients(batch, outputs_to_take_gradients_of)
 
     def _with_gradients(
@@ -687,11 +689,12 @@ class TrainingModel(torch.nn.Module):
     def _graphed(
         self, batch: Dict[str, torch.Tensor], names: List[str]
     ) -> Dict[str, Dict[int, torch.Tensor]]:
-        """``_with_gradients`` replayed from a CUDA graph, for a fixed cutoff. The
-        graph holds the activations of one step, so there is one, captured for the
-        largest sizes met so far: the atoms, the edges, the edges at s = 1 and below
-        and the structures are padded to these sizes, with isolated dummy atoms and
-        edges between two of them; the edges at s = 1 are found before the replay."""
+        """``_with_gradients``, or the predictions alone without ``names``, replayed
+        from a CUDA graph, for a fixed cutoff. The graph holds the activations of one
+        step, so there is one, captured for the largest sizes met so far: the atoms,
+        the edges, the edges at s = 1 and below and the structures are padded to these
+        sizes, with isolated dummy atoms and edges between two of them; the edges at
+        s = 1 are found before the replay."""
         positions, cells, species = batch["positions"], batch["cells"], batch["species"]
         centers, neighbors = batch["center_indices"], batch["neighbor_indices"]
         pc = self.module.precomputer
@@ -803,7 +806,12 @@ class TrainingModel(torch.nn.Module):
                     "structure_centers": structure_centers,
                     "n_atoms": structure_centers.new_zeros(len(cells)),
                 }
-                predictions = this._with_gradients(padded, names, (bulk, shell))
+                if len(names) == 0:
+                    predictions = this._predictions(
+                        padded, positions, cells, (bulk, shell)
+                    )
+                else:
+                    predictions = this._with_gradients(padded, names, (bulk, shell))
                 output_keys[:] = [
                     (n, l)
                     for n in this.module.last_layers
@@ -918,16 +926,21 @@ class TrainingModel(torch.nn.Module):
         x: torch.Tensor,
         s: List[torch.Tensor],
         partition: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        tables: bool = True,
     ):
         """The outputs of the radial MLPs of all layers, [E, k_l] for each layer and
         l, with ``s`` the cutoff values of the first layer and of the following ones:
         from per-step tables, a cubic in z for the l with a single basis function, a
         cubic in x for the others at s = 1, and from the MLPs for the others at
-        s < 1."""
+        s < 1. Without ``tables``, all come from the MLPs."""
         bm = self.module
         mlps = [bm.invariant_message_passer.radial_basis_mlp] + [
             mp.radial_basis_mlp for mp in bm.equivariant_message_passers
         ]
+        if not tables:
+            if not bm.precomputer.cutoff_after_mlp:
+                return [mlp(radial_basis) for mlp in mlps]
+            return [mlp(radial_basis, s[min(k, 1)]) for k, mlp in enumerate(mlps)]
         dtype = x.dtype
         E = len(x)
         radial: List[List[torch.Tensor]] = [[] for _ in mlps]
@@ -981,7 +994,7 @@ class TrainingModel(torch.nn.Module):
         return radial
 
     def _predictions(
-        self, batch, positions, cells, partition=None
+        self, batch, positions, cells, partition=None, tables: bool = True
     ) -> Dict[str, Dict[int, torch.Tensor]]:
         bm = self.module
         device, dtype = positions.device, positions.dtype
@@ -991,7 +1004,7 @@ class TrainingModel(torch.nn.Module):
             }
         U_dict = bm.U_dict
         graph, sh, radial_basis, x, s = self._edges(batch, positions, cells)
-        radial_layers = self._radial(radial_basis, x, s, partition)
+        radial_layers = self._radial(radial_basis, x, s, partition, tables)
         E = len(graph.centers)
         sh = [s * bm.initial_scaling for s in sh]
 
