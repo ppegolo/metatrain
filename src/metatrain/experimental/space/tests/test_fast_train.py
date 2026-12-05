@@ -1,9 +1,15 @@
+import copy
+
 import pytest
 import torch
 from metatomic.torch import ModelOutput
 
+from metatrain.experimental.space import SPACE
 from metatrain.experimental.space.fast.train import TrainingModel
+from metatrain.utils.data import DatasetInfo
+from metatrain.utils.data.target_info import get_generic_target_info
 
+from . import MODEL_HYPERS
 from .fast_utils import build_model, make_system, srtio3, water_box
 
 
@@ -77,6 +83,53 @@ def test_training_model_matches_gradient_model(hypers):
             assert g.count_nonzero() == 0, name
             continue
         assert (result[3][name] - g).abs().max() < 1e-6 * g.abs().max(), name
+
+
+def test_training_model_spherical_target():
+    """A per-atom spherical target without gradients, with orders up to ``l_max`` = 4
+    and two more from products of features."""
+    dtype = torch.float64
+    hypers = copy.deepcopy(MODEL_HYPERS)
+    hypers["num_element_channels"] = 16
+    hypers["radial_basis"]["max_eigenvalue"] = 60.0
+    target = {
+        "quantity": "",
+        "unit": "",
+        "sample_kind": "atom",
+        "num_subtargets": 1,
+        "type": {
+            "spherical": {
+                "irreps": [
+                    {"o3_lambda": l, "o3_sigma": 1, "num": n}
+                    for l, n in enumerate([3, 2, 2, 1, 1, 2, 2])  # noqa: E741
+                ]
+            }
+        },
+    }
+    info = DatasetInfo(
+        length_unit="angstrom",
+        atomic_types=[1, 8],
+        targets={"mtt::rho": get_generic_target_info("mtt::rho", target)},
+    )
+    results = []
+    for fast in [False, True]:
+        torch.manual_seed(0)
+        model = SPACE(hypers, info).to(dtype).to("cuda")
+        if fast:
+            model.module = TrainingModel(model.gradient_model.module)
+        systems = [make_system(water_box(27, seed=1), model, dtype, "cuda")]
+        output = model(systems, {"mtt::rho": ModelOutput(sample_kind="atom")})
+        values = [block.values for block in output["mtt::rho"].blocks()]
+        sum((v**2).sum() for v in values).backward()
+        grads = {n: p.grad for n, p in model.named_parameters() if p.grad is not None}
+        results.append((values, grads))
+    (reference, reference_grads), (values, grads) = results
+    assert len(values) == 7
+    for a, b in zip(values, reference, strict=True):
+        assert (a - b).abs().max() < 1e-12 * b.abs().max()
+    for name, g in reference_grads.items():
+        if g.count_nonzero() > 0:
+            assert (grads[name] - g).abs().max() < 1e-12 * g.abs().max(), name
 
 
 # gradients of the kernels launched on a second stream accumulate on the first one

@@ -16,6 +16,7 @@ from metatrain.pet.modules.finetuning import (
 LORA_TARGET_MODULES = ["linear_layer"]
 HEAD_MODULES = [
     "fake_gradient_model.module.heads",
+    "fake_gradient_model.module.product_features",
     "fake_gradient_model.module.last_layers",
 ]
 LAST_LAYER_MODULES: List[str] = []

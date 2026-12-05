@@ -91,8 +91,11 @@ class RadialBasisHypers(TypedDict):
     of radial basis functions per angular momentum ``n_max_l``.
 
     A sufficiently high value of ``max_eigenvalue`` must be chosen to cover the maximum
-    rank of the target property. The following guide (only up to L = 10) can be used to
-    choose a suitable value for ``max_eigenvalue``:
+    rank of the target property. Spherical targets with orders between ``l_max + 1``
+    and ``2 * l_max`` are still supported: these orders are read out from products of
+    pairs of the model's features, which is cheaper but less expressive than raising
+    ``l_max``. The following guide (only up to L = 10) can be used to choose a suitable
+    value for ``max_eigenvalue``:
 
     .. list-table::
        :header-rows: 1
