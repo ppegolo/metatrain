@@ -2,6 +2,8 @@ from typing import Dict, List
 
 import torch
 
+from .cg_coefficients import ClebschGordanReal
+
 
 class Linear(torch.nn.Module):
     """NTK-style linear layer (NTK = neural tangent kernel)."""
@@ -14,6 +16,67 @@ class Linear(torch.nn.Module):
 
     def forward(self, x):
         return self.linear_layer(x) * self.n_feat_in ** (-0.5)
+
+
+class CoupledProduct(torch.nn.Module):
+    """Product of the features of orders ``l1`` and ``l2``, coupled to order ``L``."""
+
+    def __init__(self, k_max_l: List[int], l1: int, l2: int, L: int, n_channels: int):
+        super().__init__()
+        self.l1 = l1
+        self.l2 = l2
+        self.linear_1 = Linear(k_max_l[l1], n_channels)
+        self.linear_2 = Linear(k_max_l[l2], n_channels)
+        self.register_buffer(
+            "cg",
+            ClebschGordanReal().get((l1, l2, L)).to(torch.get_default_dtype()),
+            persistent=False,
+        )
+
+    def forward(self, features: List[torch.Tensor]) -> torch.Tensor:
+        return torch.einsum(
+            "nai,nbi,abm->nmi",
+            self.linear_1(features[self.l1]),
+            self.linear_2(features[self.l2]),
+            self.cg,
+        )
+
+
+class ProductFeatures(torch.nn.Module):
+    """Features of the orders ``l_max + 1, ..., l_out_max``, which the model does not
+    carry, from products of pairs of the features it does carry.
+
+    Order ``L`` concatenates one :class:`CoupledProduct` for each pair ``l1 <= l2``
+    that reaches it (``l1 + l2 >= L``) with the parity of a proper tensor
+    (``l1 + l2 + L`` even).
+    """
+
+    def __init__(self, k_max_l: List[int], l_out_max: int) -> None:
+        super().__init__()
+        l_max = len(k_max_l) - 1
+        n_channels = k_max_l[l_max]
+        products = []
+        for L in range(l_max + 1, l_out_max + 1):
+            products.append(
+                torch.nn.ModuleList(
+                    [
+                        CoupledProduct(k_max_l, l1, l2, L, n_channels)
+                        for l1 in range(l_max + 1)
+                        for l2 in range(l1, l_max + 1)
+                        if l1 + l2 >= L and (l1 + l2 + L) % 2 == 0
+                    ]
+                )
+            )
+        self.products = torch.nn.ModuleList(products)
+        self.num_features = [len(p) * n_channels for p in products]
+
+    def forward(self, features: List[torch.Tensor]) -> List[torch.Tensor]:
+        product_features: List[torch.Tensor] = []
+        for products in self.products:
+            product_features.append(
+                torch.cat([product(features) for product in products], dim=-1)
+            )
+        return product_features
 
 
 class LinearList(torch.nn.Module):

@@ -3,6 +3,7 @@ import copy
 import pytest
 import torch
 from metatomic.torch import ModelOutput, System
+from metatomic.torch.o3 import random_transformations
 
 from metatrain.experimental.space import SPACE
 from metatrain.experimental.space.modules.base_model import _make_k_max_l
@@ -211,3 +212,78 @@ def test_last_layer_features_do_not_depend_on_other_targets():
         model([system], outputs)[name].block(0).values,
         model_b([system], outputs)[name].block(0).values,
     )
+
+
+def test_spherical_target_above_l_max():
+    """Check that the orders of a spherical target above ``l_max``, and their
+    last-layer features, rotate with the system, including in torchscript mode."""
+    target_info = get_generic_target_info(
+        "mtt::spherical",
+        {
+            "quantity": "",
+            "unit": "",
+            "sample_kind": "atom",
+            "num_subtargets": 1,
+            "type": {
+                "spherical": {
+                    "irreps": [
+                        {"o3_lambda": l, "o3_sigma": 1, "num": 2}
+                        for l in range(5)  # noqa: E741
+                    ]
+                }
+            },
+        },
+    )
+    model = SPACE(
+        _make_hypers(),
+        DatasetInfo(
+            length_unit="Angstrom",
+            atomic_types=[1, 6],
+            targets={"mtt::spherical": target_info},
+        ),
+    ).to(torch.float64)
+    assert model.l_max == 2
+
+    torch.manual_seed(0)
+    system = System(
+        types=torch.tensor([6, 1, 1, 6, 1]),
+        positions=torch.randn(5, 3, dtype=torch.float64),
+        cell=torch.zeros(3, 3, dtype=torch.float64),
+        pbc=torch.tensor([False, False, False]),
+    )
+    transformation = random_transformations(
+        1, 4, device=system.positions.device, dtype=torch.float64
+    )
+    rotated_system = transformation.transform_systems([system])[0]
+    neighbor_lists = model.requested_neighbor_lists()
+    system = get_system_with_neighbor_lists(system, neighbor_lists)
+    rotated_system = get_system_with_neighbor_lists(rotated_system, neighbor_lists)
+
+    outputs = {
+        "mtt::spherical": ModelOutput(sample_kind="atom"),
+        "mtt::aux::spherical_last_layer_features": ModelOutput(sample_kind="atom"),
+    }
+    output = model([system], outputs)
+    rotated_output = model([rotated_system], outputs)
+    del model.gradient_model
+    del model.fake_gradient_model
+    scripted_output = torch.jit.script(model)([system], outputs)
+    for name in outputs:
+        for l in [3, 4]:  # noqa: E741
+            values = output[name].block({"o3_lambda": l}).values
+            atol = 1e-6 * float(values.detach().abs().max())
+            assert atol > 0
+            torch.testing.assert_close(
+                rotated_output[name].block({"o3_lambda": l}).values,
+                (
+                    values.swapaxes(-1, -2) @ transformation.wigner_D_matrices(l)[0].T
+                ).swapaxes(-1, -2),
+                atol=atol,
+                rtol=0,
+            )
+            torch.testing.assert_close(
+                scripted_output[name].block({"o3_lambda": l}).values,
+                values,
+                atol=atol,
+                rtol=0,
+            )

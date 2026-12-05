@@ -740,6 +740,8 @@ class FastSPACE(torch.nn.Module):
             f = list(features)
             f[0] = head(f[0])
             llf[name] = f
+        for name, product_features in bm.product_features.items():
+            llf[name] = llf[name] + product_features(features)
         for name, layers in bm.last_layers.items():
             return_dict[name] = {
                 int(l): layer(llf[name][int(l)])  # noqa: E741

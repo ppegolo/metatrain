@@ -6,7 +6,7 @@ from torch.func import functional_call, grad
 
 from .cg_coefficients import get_cg_coefficients
 from .cg_iterator import CGIterator
-from .layers import Linear
+from .layers import Linear, ProductFeatures
 from .message_passing import EquivariantMessagePasser, InvariantMessagePasser
 from .precomputations import Precomputer
 from .tensor_product import couple_features_all, uncouple_features_all
@@ -173,6 +173,7 @@ class BaseModel(torch.nn.Module):
         # Heads and last layers
         self.head_types = self.hypers["heads"]
         self.heads = torch.nn.ModuleDict()
+        self.product_features = torch.nn.ModuleDict()
         self.last_layers = torch.nn.ModuleDict()
         for target_name, target_info in dataset_info.targets.items():
             self._add_output(target_name, target_info)
@@ -301,6 +302,11 @@ class BaseModel(torch.nn.Module):
             last_layer_features[0] = layer(last_layer_features[0])  # only L=0
             last_layer_feature_dict[output_name] = last_layer_features
 
+        for output_name, layer in self.product_features.items():
+            last_layer_feature_dict[output_name] = last_layer_feature_dict[
+                output_name
+            ] + layer(features)
+
         for output_name, layer in self.last_layers.items():
             output: Dict[int, torch.Tensor] = {}
             for l_str, layer_L in layer.items():
@@ -389,16 +395,24 @@ class BaseModel(torch.nn.Module):
                 # s = int(key_values[1]) is ignored here
                 irreps.append(l)
                 # provide good error if the basis is not big enough
-                if l > self.l_max:
+                if l > 2 * self.l_max:
                     raise ValueError(
-                        f"Target {target_name} requires l={l}, but the model's basis "
-                        f"only goes up to l={self.l_max}. You should increase the "
+                        f"Target {target_name} requires l={l}, but products of the "
+                        f"model's basis, which goes up to l={self.l_max}, only reach "
+                        f"l={2 * self.l_max}. You should increase the "
                         "``max_eigenvalue`` hyperparameter."
                     )
+            num_features = list(self.k_max_l)
+            if max(irreps) > self.l_max:
+                # the orders above ``l_max`` are read out from products of features
+                self.product_features[target_name] = ProductFeatures(
+                    self.k_max_l, max(irreps)
+                )
+                num_features += self.product_features[target_name].num_features
             self.last_layers[target_name] = torch.nn.ModuleDict(
                 {
                     str(l): Linear(
-                        self.k_max_l[l],
+                        num_features[l],
                         len(target_info.layout.block({"o3_lambda": l}).properties),
                     )
                     for l in irreps  # noqa: E741
@@ -417,6 +431,8 @@ class BaseModel(torch.nn.Module):
         """
         if target_name in self.heads:
             del self.heads[target_name]
+        if target_name in self.product_features:
+            del self.product_features[target_name]
         if target_name in self.last_layers:
             del self.last_layers[target_name]
 

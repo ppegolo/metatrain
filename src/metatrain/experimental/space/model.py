@@ -512,6 +512,10 @@ class SPACE(ModelInterface[ModelHypers]):
             self.module.module.last_layers[target_name].to(
                 device=reference.device, dtype=reference.dtype
             )
+            if target_name in self.module.module.product_features:
+                self.module.module.product_features[target_name].to(
+                    device=reference.device, dtype=reference.dtype
+                )
 
         if target_info.is_cartesian and len(target_info.layout.block().components) == 2:
             # rank-2 Cartesian: store internal spherical layout (l=0, l=1, l=2)
@@ -546,11 +550,11 @@ class SPACE(ModelInterface[ModelHypers]):
                 block.properties for block in target_info.layout.blocks()
             ]
 
-        # the features of order lambda have k_max_l[lambda] channels
+        last_layers = self.module.module.last_layers[target_name]
         llf_blocks: List[TensorBlock] = []
         for components in self.component_labels[target_name]:
             o3_lambda = (len(components[0]) - 1) // 2 if len(components) > 0 else 0
-            num_features = self.k_max_l[o3_lambda]
+            num_features = last_layers[str(o3_lambda)].linear_layer.in_features
             llf_blocks.append(
                 TensorBlock(
                     values=torch.empty(

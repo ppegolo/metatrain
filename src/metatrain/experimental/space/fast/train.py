@@ -1138,6 +1138,10 @@ def _readout(bm, features: List[torch.Tensor]) -> Dict[str, Dict[int, torch.Tens
         last_layer_features = list(features)
         last_layer_features[0] = layer(last_layer_features[0])
         last_layer_feature_dict[output_name] = last_layer_features
+    for output_name, layer in bm.product_features.items():
+        last_layer_feature_dict[output_name] = last_layer_feature_dict[
+            output_name
+        ] + layer(features)
     for output_name, layer in bm.last_layers.items():
         output: Dict[int, torch.Tensor] = {}
         for l_str, layer_L in layer.items():
