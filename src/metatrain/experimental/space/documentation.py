@@ -262,7 +262,7 @@ class TrainerHypers(TypedDict):
     GPUs: the same energies, forces, stresses and gradients as the default to float32
     precision, several times faster. The radial functions come from tables rebuilt at
     every step; with ``radial_basis.cutoff_after_mlp`` all of them do, otherwise the
-    edges in the cutoff region still evaluate the radial MLPs. Requires ``l_max <= 2``;
+    edges in the cutoff region still evaluate the radial MLPs. Requires ``l_max <= 4``;
     CUDA graphs need a fixed cutoff (``num_neighbors_adaptive: null``). Needs Triton
     (``pip install triton``), which is not installed with the architecture.
     """

@@ -53,7 +53,7 @@ def _next_pow2(n: int) -> int:
 
 
 def _r_offsets(offsets: List[int]) -> List[int]:
-    return offsets + [0] * (4 - len(offsets))
+    return offsets + [0] * (5 - len(offsets))
 
 
 class RadialTables:
@@ -147,15 +147,17 @@ class GroupSpec:
 
 
 @triton.jit
-def _r_offset(l: tl.constexpr, r_off0, r_off1, r_off2, r_off3):  # noqa: E741
+def _r_offset(l: tl.constexpr, r_off0, r_off1, r_off2, r_off3, r_off4):  # noqa: E741
     if l == 0:
         return r_off0
     elif l == 1:
         return r_off1
     elif l == 2:
         return r_off2
-    else:
+    elif l == 3:
         return r_off3
+    else:
+        return r_off4
 
 
 @triton.jit
@@ -354,6 +356,7 @@ def _tp_segment_kernel(
     r_off1,
     r_off2,
     r_off3,
+    r_off4,
     F_ptr,
     neighbors_ptr,
     segments_ptr,
@@ -394,7 +397,7 @@ def _tp_segment_kernel(
         for l in tl.static_range(L):  # noqa: E741
             R_l, _, _ = _radial(
                 l,
-                _r_offset(l, r_off0, r_off1, r_off2, r_off3) + c,
+                _r_offset(l, r_off0, r_off1, r_off2, r_off3, r_off4) + c,
                 c_mask,
                 coords_ptr + e * NC,
                 x,
@@ -446,6 +449,7 @@ def _tp_segment_backward_kernel(
     r_off1,
     r_off2,
     r_off3,
+    r_off4,
     G_ptr,
     H_ptr,
     neighbors_ptr,
@@ -517,7 +521,7 @@ def _tp_segment_backward_kernel(
         for l in tl.static_range(L):  # noqa: E741
             R_l, d1, d2 = _radial(
                 l,
-                _r_offset(l, r_off0, r_off1, r_off2, r_off3) + c,
+                _r_offset(l, r_off0, r_off1, r_off2, r_off3, r_off4) + c,
                 c_mask,
                 coords_ptr + e * NC,
                 x,
@@ -1049,15 +1053,17 @@ class Density(torch.autograd.Function):
 
 
 @triton.jit
-def _pick(l: tl.constexpr, a0, a1, a2, a3):  # noqa: E741
+def _pick(l: tl.constexpr, a0, a1, a2, a3, a4):  # noqa: E741
     if l == 0:
         return a0
     elif l == 1:
         return a1
     elif l == 2:
         return a2
-    else:
+    elif l == 3:
         return a3
+    else:
+        return a4
 
 
 @triton.jit
@@ -1080,16 +1086,19 @@ def _density_kernel(
     r_off1,
     r_off2,
     r_off3,
+    r_off4,
     W0_ptr,
     W1_ptr,
     W2_ptr,
     W3_ptr,
+    W4_ptr,
     neighbors_ptr,
     segments_ptr,
     out0_ptr,
     out1_ptr,
     out2_ptr,
     out3_ptr,
+    out4_ptr,
     S2C: tl.constexpr,
     S2Q: tl.constexpr,
     S1C: tl.constexpr,
@@ -1121,7 +1130,7 @@ def _density_kernel(
                 c_mask = c < ((KS >> (16 * l)) & 0xFFFF)
                 R, _, _ = _radial(
                     l,
-                    _r_offset(l, r_off0, r_off1, r_off2, r_off3) + c,
+                    _r_offset(l, r_off0, r_off1, r_off2, r_off3, r_off4) + c,
                     c_mask,
                     coords_ptr + e * NC,
                     x,
@@ -1147,7 +1156,7 @@ def _density_kernel(
                 RW = R
                 if WEIGHTED:
                     RW = R * tl.load(
-                        _pick(l, W0_ptr, W1_ptr, W2_ptr, W3_ptr)
+                        _pick(l, W0_ptr, W1_ptr, W2_ptr, W3_ptr, W4_ptr)
                         + nbr * ((KS >> (16 * l)) & 0xFFFF)
                         + c,
                         mask=c_mask,
@@ -1163,7 +1172,7 @@ def _density_kernel(
         acc = updated
     for l in tl.static_range(L):  # noqa: E741
         if PART * BLOCK_C < ((KS >> (16 * l)) & 0xFFFF):
-            out = _pick(l, out0_ptr, out1_ptr, out2_ptr, out3_ptr) + n * (
+            out = _pick(l, out0_ptr, out1_ptr, out2_ptr, out3_ptr, out4_ptr) + n * (
                 (2 * l + 1) * ((KS >> (16 * l)) & 0xFFFF)
             )
             for m in tl.static_range(2 * l + 1):
@@ -1194,16 +1203,19 @@ def _density_backward_kernel(
     r_off1,
     r_off2,
     r_off3,
+    r_off4,
     W0_ptr,
     W1_ptr,
     W2_ptr,
     W3_ptr,
+    W4_ptr,
     neighbors_ptr,
     segments_ptr,
     G0_ptr,
     G1_ptr,
     G2_ptr,
     G3_ptr,
+    G4_ptr,
     grad_sh_ptr,
     grad_coords_ptr,
     S2C: tl.constexpr,
@@ -1232,7 +1244,7 @@ def _density_backward_kernel(
             if PART * BLOCK_C < ((KS >> (16 * l)) & 0xFFFF):
                 G = G + (
                     tl.load(
-                        _pick(l, G0_ptr, G1_ptr, G2_ptr, G3_ptr)
+                        _pick(l, G0_ptr, G1_ptr, G2_ptr, G3_ptr, G4_ptr)
                         + n * ((2 * l + 1) * ((KS >> (16 * l)) & 0xFFFF))
                         + m * ((KS >> (16 * l)) & 0xFFFF)
                         + c,
@@ -1253,7 +1265,7 @@ def _density_backward_kernel(
                 c_mask = c < ((KS >> (16 * l)) & 0xFFFF)
                 R, d1, d2 = _radial(
                     l,
-                    _r_offset(l, r_off0, r_off1, r_off2, r_off3) + c,
+                    _r_offset(l, r_off0, r_off1, r_off2, r_off3, r_off4) + c,
                     c_mask,
                     coords_ptr + e * NC,
                     x,
@@ -1279,7 +1291,7 @@ def _density_backward_kernel(
                 RW = R
                 if WEIGHTED:
                     W = tl.load(
-                        _pick(l, W0_ptr, W1_ptr, W2_ptr, W3_ptr)
+                        _pick(l, W0_ptr, W1_ptr, W2_ptr, W3_ptr, W4_ptr)
                         + nbr * ((KS >> (16 * l)) & 0xFFFF)
                         + c,
                         mask=c_mask,
@@ -1319,8 +1331,8 @@ def _density_backward_kernel(
             tl.store(x_ptr + 1, g)
 
 
-def _list4(values):
-    return list(values) + [values[0]] * (4 - len(values))
+def _list5(values):
+    return list(values) + [values[0]] * (5 - len(values))
 
 
 class InvariantDensity(torch.autograd.Function):
@@ -1357,10 +1369,10 @@ class InvariantDensity(torch.autograd.Function):
                 coords,
                 coords.shape[1],
                 *_r_offsets(offsets),
-                *_list4(W or [sh]),
+                *_list5(W or [sh]),
                 index.neighbors,
                 index.segments,
-                *_list4(outputs),
+                *_list5(outputs),
                 **r_kwargs,
                 L=len(K),
                 KS=_pack(K),
@@ -1389,10 +1401,10 @@ class InvariantDensity(torch.autograd.Function):
                 coords,
                 coords.shape[1],
                 *_r_offsets(ctx.offsets),
-                *_list4(W or [sh]),
+                *_list5(W or [sh]),
                 ctx.index.neighbors,
                 ctx.index.segments,
-                *_list4([g.contiguous() for g in grad_outputs]),
+                *_list5([g.contiguous() for g in grad_outputs]),
                 grad_sh,
                 grad_coords,
                 **r_kwargs,
