@@ -293,10 +293,12 @@ def _edge_kernel(
     a = tl.arange(0, AP)
     j = tl.arange(0, JP)
     aj_mask = (a < A)[:, None] & (j < J)[None, :]
-    # dS/dY for p = 0, 1, 2 (P <= 3)
+    # dS/dY for p = 0..4 (P <= 5)
     y_bar0 = tl.zeros((BLOCK_E, AP, JP), dtype=y_ptr.dtype.element_ty)
     y_bar1 = tl.zeros((BLOCK_E, AP, JP), dtype=y_ptr.dtype.element_ty)
     y_bar2 = tl.zeros((BLOCK_E, AP, JP), dtype=y_ptr.dtype.element_ty)
+    y_bar3 = tl.zeros((BLOCK_E, AP, JP), dtype=y_ptr.dtype.element_ty)
+    y_bar4 = tl.zeros((BLOCK_E, AP, JP), dtype=y_ptr.dtype.element_ty)
     for c0 in range(0, C, BLOCK_C):
         c = c0 + tl.arange(0, BLOCK_C)
         c_mask = c < C
@@ -347,8 +349,12 @@ def _edge_kernel(
                     y_bar0 += contribution
                 elif p == 1:
                     y_bar1 += contribution
-                else:
+                elif p == 2:
                     y_bar2 += contribution
+                elif p == 3:
+                    y_bar3 += contribution
+                else:
+                    y_bar4 += contribution
     if NEED_Y:
         aj = (a[:, None] * J + j[None, :])[None, :, :]
         mask = e_mask[:, None, None] & aj_mask[None, :, :]
@@ -360,6 +366,14 @@ def _edge_kernel(
         if P > 2:
             tl.store(
                 y_out_ptr + ((e * P + 2) * A * J)[:, None, None] + aj, y_bar2, mask=mask
+            )
+        if P > 3:
+            tl.store(
+                y_out_ptr + ((e * P + 3) * A * J)[:, None, None] + aj, y_bar3, mask=mask
+            )
+        if P > 4:
+            tl.store(
+                y_out_ptr + ((e * P + 4) * A * J)[:, None, None] + aj, y_bar4, mask=mask
             )
 
 
@@ -423,8 +437,8 @@ def _segment(graph: EdgeGraph, Y, R, X, transpose: bool) -> torch.Tensor:
 
 def _edge(graph: EdgeGraph, Y, R, H, G, shapes, need_y: bool, need_r: bool):
     E, P, A, J = shapes
-    if P > 3:
-        raise ValueError(f"the edge kernel supports P <= 3, got {P}")
+    if P > 5:
+        raise ValueError(f"the edge kernel supports P <= 5, got {P}")
     B, C = H.shape[2], H.shape[3]
     y_out = torch.empty((E, P, A, J), dtype=H.dtype, device=H.device) if need_y else H
     r_out = torch.empty((E, P, C), dtype=H.dtype, device=H.device) if need_r else H
@@ -528,12 +542,12 @@ def four_linear_reference(graph: EdgeGraph, free: str, Y, R, H, G) -> torch.Tens
 def spherical_harmonics(
     vectors: torch.Tensor, F: torch.Tensor, l_max: int
 ) -> List[torch.Tensor]:
-    """sqrt(4 pi) Y_lm of the pair vectors for l <= 2, one [E, 2l+1] tensor per l with
+    """sqrt(4 pi) Y_lm of the pair vectors for l <= 4, one [E, 2l+1] tensor per l with
     m = -l..l: the polynomials of ``SphericalHarmonicsNoSphericart``, with its
     prefactors ``F``."""
-    if l_max > 2:
+    if l_max > 4:
         raise ValueError(
-            f"the training kernels support l_max <= 2, this model has {l_max}"
+            f"the training kernels support l_max <= 4, this model has {l_max}"
         )
     x, y, z = (vectors / torch.sqrt((vectors**2).sum(dim=1, keepdim=True))).unbind(1)
     F = F.to(vectors.dtype)
@@ -551,6 +565,42 @@ def spherical_harmonics(
                     F[3] * ((3.0 * z * z - 1.0) / 2.0) / sqrt2,
                     F[4] * (-3.0 * z) * x,
                     F[5] * 3.0 * (x * x - y * y),
+                ],
+                dim=1,
+            )
+        )
+    if l_max >= 3:
+        s3, c3 = y * (3.0 * x * x - y * y), x * (x * x - 3.0 * y * y)
+        q1 = -(15.0 * z * z - 3.0) / 2.0
+        out.append(
+            torch.stack(
+                [
+                    F[9] * -15.0 * s3,
+                    F[8] * 15.0 * z * (2.0 * x * y),
+                    F[7] * q1 * y,
+                    F[6] * ((5.0 * z * z - 3.0) * z / 2.0) / sqrt2,
+                    F[7] * q1 * x,
+                    F[8] * 15.0 * z * (x * x - y * y),
+                    F[9] * -15.0 * c3,
+                ],
+                dim=1,
+            )
+        )
+    if l_max >= 4:
+        q1 = -(35.0 * z * z - 15.0) * z / 2.0
+        q2 = (105.0 * z * z - 15.0) / 2.0
+        out.append(
+            torch.stack(
+                [
+                    F[14] * 105.0 * (4.0 * x * y * (x * x - y * y)),
+                    F[13] * -105.0 * z * s3,
+                    F[12] * q2 * (2.0 * x * y),
+                    F[11] * q1 * y,
+                    F[10] * (((35.0 * z * z - 30.0) * z * z + 3.0) / 8.0) / sqrt2,
+                    F[11] * q1 * x,
+                    F[12] * q2 * (x * x - y * y),
+                    F[13] * -105.0 * z * c3,
+                    F[14] * 105.0 * ((x * x - 6.0 * y * y) * x * x + y * y * y * y),
                 ],
                 dim=1,
             )

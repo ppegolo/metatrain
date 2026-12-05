@@ -10,7 +10,11 @@ from .fast_utils import build_model, make_system, water_box
 
 @pytest.mark.parametrize(
     "overrides",
-    [{}, {"radial_basis": {"max_eigenvalue": 40.0}, "num_element_channels": 16}],
+    [
+        {},
+        {"radial_basis": {"max_eigenvalue": 40.0}, "num_element_channels": 16},
+        {"radial_basis": {"max_eigenvalue": 60.0}, "num_element_channels": 16},
+    ],
 )
 def test_edge_features_match_pytorch(overrides):
     torch.manual_seed(0)

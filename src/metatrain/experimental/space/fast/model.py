@@ -76,9 +76,9 @@ class FastSPACE(torch.nn.Module):
         dtype = next(base_model.parameters()).dtype
         k_max_l = base_model.k_max_l
         l_max = base_model.l_max
-        if l_max > 3:
+        if l_max > 4:
             raise ValueError(
-                f"the fast SPACE kernels support l_max <= 3, this model has {l_max}"
+                f"the fast SPACE kernels support l_max <= 4, this model has {l_max}"
             )
         n_max_l = base_model.precomputer.n_max_l
         ranges = z_ranges(base_model)

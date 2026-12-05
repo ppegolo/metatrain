@@ -10,6 +10,7 @@ HYPERS = {
     "default": {},
     "fixed_cutoff": {"num_neighbors_adaptive": None, "cutoff": 4.0},
     "l_max_3": {"radial_basis": {"max_eigenvalue": 40.0}, "num_element_channels": 16},
+    "l_max_4": {"radial_basis": {"max_eigenvalue": 60.0}, "num_element_channels": 16},
     "rectangular": {"force_rectangular": True, "num_element_channels": 32},
 }
 

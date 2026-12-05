@@ -16,7 +16,7 @@ import triton.language as tl
 
 @triton.jit
 def _spherical_harmonics(x, y, z, LMAX: tl.constexpr):
-    """sqrt(4 pi) Y_lm of the unit vector (x, y, z), l <= LMAX <= 3, ordered by l and
+    """sqrt(4 pi) Y_lm of the unit vector (x, y, z), l <= LMAX <= 4, ordered by l and
     then m = -l..l."""
     s3: tl.constexpr = 1.7320508075688772
     s5: tl.constexpr = 2.23606797749979
@@ -45,6 +45,21 @@ def _spherical_harmonics(x, y, z, LMAX: tl.constexpr):
             c * x * (5.0 * z * z - 1.0),
             0.5 * s105 * z * (x * x - y * y),
             a * x * (x * x - 3.0 * y * y),
+        )
+    if LMAX >= 4:
+        s35: tl.constexpr = 5.916079783099616
+        b: tl.constexpr = 6.274950199005566  # 3 / 2 sqrt(35 / 2)
+        d: tl.constexpr = 2.3717082451262845  # 3 / 2 sqrt(5 / 2)
+        out = out + (
+            1.5 * s35 * x * y * (x * x - y * y),
+            b * y * z * (3.0 * x * x - y * y),
+            1.5 * s5 * x * y * (7.0 * z * z - 1.0),
+            d * y * z * (7.0 * z * z - 3.0),
+            0.375 * (35.0 * z * z * z * z - 30.0 * z * z + 3.0),
+            d * x * z * (7.0 * z * z - 3.0),
+            0.75 * s5 * (x * x - y * y) * (7.0 * z * z - 1.0),
+            b * x * z * (x * x - 3.0 * y * y),
+            0.375 * s35 * (x * x * x * x - 6.0 * x * x * y * y + y * y * y * y),
         )
     return out
 
@@ -92,6 +107,37 @@ def _spherical_harmonics_grad(x, y, z, g, LMAX: tl.constexpr):
             + s7 * (7.5 * z * z - 1.5) * g[12]
             + 10.0 * c * x * z * g[13]
             + 0.5 * s105 * (x * x - y * y) * g[14]
+        )
+    if LMAX >= 4:
+        s35: tl.constexpr = 5.916079783099616
+        b: tl.constexpr = 6.274950199005566
+        d: tl.constexpr = 2.3717082451262845
+        gx += (
+            1.5 * s35 * y * (3.0 * x * x - y * y) * g[16]
+            + 6.0 * b * x * y * z * g[17]
+            + 1.5 * s5 * y * (7.0 * z * z - 1.0) * g[18]
+            + d * z * (7.0 * z * z - 3.0) * g[21]
+            + 1.5 * s5 * x * (7.0 * z * z - 1.0) * g[22]
+            + 3.0 * b * z * (x * x - y * y) * g[23]
+            + 1.5 * s35 * x * (x * x - 3.0 * y * y) * g[24]
+        )
+        gy += (
+            1.5 * s35 * x * (x * x - 3.0 * y * y) * g[16]
+            + 3.0 * b * z * (x * x - y * y) * g[17]
+            + 1.5 * s5 * x * (7.0 * z * z - 1.0) * g[18]
+            + d * z * (7.0 * z * z - 3.0) * g[19]
+            - 1.5 * s5 * y * (7.0 * z * z - 1.0) * g[22]
+            - 6.0 * b * x * y * z * g[23]
+            - 1.5 * s35 * y * (3.0 * x * x - y * y) * g[24]
+        )
+        gz += (
+            b * y * (3.0 * x * x - y * y) * g[17]
+            + 21.0 * s5 * x * y * z * g[18]
+            + d * y * (21.0 * z * z - 3.0) * g[19]
+            + 7.5 * z * (7.0 * z * z - 3.0) * g[20]
+            + d * x * (21.0 * z * z - 3.0) * g[21]
+            + 10.5 * s5 * z * (x * x - y * y) * g[22]
+            + b * x * (x * x - 3.0 * y * y) * g[23]
         )
     return gx, gy, gz
 

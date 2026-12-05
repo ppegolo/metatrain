@@ -16,6 +16,12 @@ HYPERS = {
         "cutoff": 4.0,
         "radial_basis": {"cutoff_after_mlp": True},
     },
+    "l_max_4": {
+        "num_neighbors_adaptive": None,
+        "cutoff": 4.0,
+        "radial_basis": {"max_eigenvalue": 60.0, "cutoff_after_mlp": True},
+        "num_element_channels": 16,
+    },
     "message_cutoff": {
         "num_neighbors_adaptive": None,
         "cutoff": 4.0,
