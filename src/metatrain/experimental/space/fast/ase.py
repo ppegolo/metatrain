@@ -96,6 +96,7 @@ class SPACECalculator(Calculator):
         )
         self._batch = self._batch_of(neighbors.samples.values, self._types, self._cell)
         self._reference = positions.copy()
+        self._gpu_reference = gpu_positions
         self.n_builds += 1
         return gpu_positions
 
@@ -257,13 +258,40 @@ class SPACECalculator(Calculator):
         gpu_positions = torch.tensor(
             positions, dtype=torch.float32, device=self.device, requires_grad=True
         )
+        energies, gradient = self._energies_gradient(gpu_positions)
+        self.results = {
+            "energy": energies.double().sum().item(),
+            "energies": energies.double().cpu().numpy(),
+            "forces": -gradient.double().cpu().numpy(),
+        }
+
+    def compute_tensors(self, positions: torch.Tensor):
+        """Energy and forces [N, 3], float64 tensors on the device, at ``positions``
+        [N, 3] (Å), a tensor on the device, for the atomic types, cell and periodicity
+        of the last call of ``calculate``. The only synchronization with the device is
+        the check of the displacements against the skin."""
+        positions = positions.detach()
+        moved = ((positions - self._gpu_reference) ** 2).sum(dim=1).max()
+        if bool(moved > (self.skin / 2) ** 2):
+            gpu_positions = self._build(positions.cpu().numpy())
+            if self.cuda_graphs:
+                self._load_graph(gpu_positions)
+        if not self.cuda_graphs:
+            gpu_positions = positions.to(torch.float32).requires_grad_(True)
+            energies, gradient = self._energies_gradient(gpu_positions)
+            return energies.double().sum(), -gradient.double()
+        graph, static_positions, _, _, out, _ = self._graph
+        with torch.no_grad():
+            static_positions.copy_(positions)
+        graph.replay()
+        return out[-1].clone(), out[:-1].reshape(-1, 3).clone()
+
+    def _energies_gradient(self, gpu_positions):
+        """Energies of the atoms and gradient of their sum with respect to the
+        positions, without a CUDA graph."""
         energies = (
             self._atom_scale * self._raw_energies(gpu_positions, self._batch)
             + self._atom_shift
         )
         (gradient,) = torch.autograd.grad(energies.sum(), gpu_positions)
-        self.results = {
-            "energy": energies.detach().double().sum().item(),
-            "energies": energies.detach().double().cpu().numpy(),
-            "forces": -gradient.double().cpu().numpy(),
-        }
+        return energies.detach(), gradient
