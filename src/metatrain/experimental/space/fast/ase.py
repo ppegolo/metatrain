@@ -6,7 +6,9 @@ moved by more than half the skin since the last build; in between, a step replay
 CUDA graph that takes the positions to the energy and the forces, without building
 metatomic Systems or TensorMaps. The scaler and additive (composition) models of the
 checkpoint act on the energy of each atom as an affine function of its atomic type,
-fitted against the full model whenever the atomic types change.
+fitted against the full model whenever the atomic types change. A model conditioned on
+the total charge and spin multiplicity reads them from ``atoms.info`` (``charge`` and
+``spin_multiplicity``, by default a neutral singlet).
 """
 
 from typing import Any, Dict, Optional
@@ -15,6 +17,7 @@ import numpy as np
 import torch
 import vesin.metatomic
 from ase.calculators.calculator import Calculator, all_changes
+from metatensor.torch import Labels, TensorBlock, TensorMap
 from metatomic.torch import ModelOutput, NeighborListOptions, System
 
 from .model import make_fast
@@ -76,6 +79,8 @@ class SPACECalculator(Calculator):
         # atomic numbers, cell and periodicity of the last system, and their tensors
         self._key = None
         self._types: Optional[torch.Tensor] = None
+        # total charge and spin multiplicity, for a conditioned model
+        self._conditioning: Dict[str, torch.Tensor] = {}
         self._cell: Optional[torch.Tensor] = None
         self._pbc: Optional[torch.Tensor] = None
         # energy of each atom = scale[type] * raw energy + shift[type]
@@ -86,7 +91,18 @@ class SPACECalculator(Calculator):
         self.n_builds = 0
 
     def _system(self, positions, types, cell, pbc) -> System:
-        return System(types=types, positions=positions, cell=cell, pbc=pbc)
+        system = System(types=types, positions=positions, cell=cell, pbc=pbc)
+        for key, value in self._conditioning.items():
+            block = TensorBlock(
+                values=value.reshape(1, 1).to(dtype=positions.dtype, device="cpu"),
+                samples=Labels("system", torch.zeros((1, 1), dtype=torch.int32)),
+                components=[],
+                properties=Labels.range(key, 1),
+            )
+            system.add_data(
+                key, TensorMap(Labels.single(), [block]).to(positions.device)
+            )
+        return system
 
     def _build(self, positions: np.ndarray):
         """Neighbor list with the skin, and the batch of the model."""
@@ -121,6 +137,13 @@ class SPACECalculator(Calculator):
         centers, neighbors, shifts, structures = pairs
         static_positions = positions.clone().requires_grad_(True)
         cell = self._cell.clone()
+        conditioning: Optional[torch.Tensor] = None
+        if self._conditioning:
+            conditioning = self.fast.base.system_conditioning(
+                self._conditioning["charge"],
+                self._conditioning["spin_multiplicity"],
+                self._batch["structure_centers"],
+            ).detach()
 
         def run():
             raw = self.fast.padded_outputs(
@@ -131,6 +154,7 @@ class SPACECalculator(Calculator):
                 neighbors,
                 structures,
                 self._types,
+                conditioning,
             )["energy"][0].reshape(len(self._types))
             energies = self._atom_scale * raw + self._atom_shift
             (gradient,) = torch.autograd.grad(energies.sum(), static_positions)
@@ -153,7 +177,7 @@ class SPACECalculator(Calculator):
         n = len(types)
         n_pairs = len(samples)
         zeros_atoms = torch.zeros(n, dtype=torch.int32, device=self.device)
-        return {
+        return self._conditioning | {
             "cells": cell.unsqueeze(0),
             "species": types,
             "n_atoms": torch.tensor([n], dtype=torch.int32, device=self.device),
@@ -217,20 +241,36 @@ class SPACECalculator(Calculator):
         super().calculate(atoms, properties, system_changes)
         numbers, cell, pbc = self.atoms.numbers, self.atoms.cell.array, self.atoms.pbc
         positions = self.atoms.positions
-        new_types = self._key is None or not np.array_equal(numbers, self._key[0])
+        if self.fast.base.system_conditioning is not None:
+            info = self.atoms.info
+            state = (int(info.get("charge", 0)), int(info.get("spin_multiplicity", 1)))
+        else:
+            state = None
+        new_types = (
+            self._key is None
+            or not np.array_equal(numbers, self._key[0])
+            or state != self._key[3]
+        )
         if (
             new_types
             or not np.allclose(cell, self._key[1], rtol=0.0, atol=1e-10)
             or not np.array_equal(pbc, self._key[2])
         ):
             self._batch = None
-            self._key = (numbers.copy(), cell.copy(), pbc.copy())
+            self._key = (numbers.copy(), cell.copy(), pbc.copy(), state)
             self._cell = torch.tensor(cell, dtype=torch.float32, device=self.device)
             self._pbc = torch.tensor(pbc, device=self.device)
         if new_types:
             # the graphs read the types, and the scale and shift of the atoms
             self._graphs = {}
             self._types = torch.tensor(numbers, dtype=torch.int32, device=self.device)
+            if state is not None:
+                self._conditioning = {
+                    key: torch.tensor([value], device=self.device)
+                    for key, value in zip(
+                        ("charge", "spin_multiplicity"), state, strict=True
+                    )
+                }
         if (
             self._batch is None
             or ((positions - self._reference) ** 2).sum(axis=1).max()

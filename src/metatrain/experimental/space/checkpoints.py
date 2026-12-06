@@ -111,6 +111,21 @@ def model_update_v6_v7(checkpoint: dict) -> None:
     checkpoint["model_data"]["model_hypers"]["message_cutoff"] = None
 
 
+def model_update_v7_v8(checkpoint: dict) -> None:
+    """
+    Update model checkpoint from version 7 to version 8.
+
+    Adds the ``system_conditioning`` hyperparameters, with conditioning off, as
+    before.
+
+    :param checkpoint: The checkpoint to update.
+    """
+    hypers = checkpoint["model_data"]["model_hypers"]
+    hypers["system_conditioning"] = False
+    hypers["max_charge"] = 10
+    hypers["max_spin_multiplicity"] = 10
+
+
 #############################
 # TRAINER ###################
 #############################

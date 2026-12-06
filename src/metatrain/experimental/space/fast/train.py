@@ -772,6 +772,12 @@ class TrainingModel(torch.nn.Module):
             pad(bulk, key[2] - len(bulk), n_edges),
             pad(shell, key[3] - len(shell), n_edges),
         )
+        if self.module.system_conditioning is not None:
+            # the padding structures are neutral singlets
+            args = args + (
+                pad(batch["charge"], n_pad_structures, 0),
+                pad(batch["spin_multiplicity"], n_pad_structures, 1),
+            )
         if self.graph is None:
             logging.info(
                 "capturing a CUDA graph for %d atoms, %d edges (%d at s = 1, "
@@ -794,6 +800,7 @@ class TrainingModel(torch.nn.Module):
                 structure_centers,
                 bulk,
                 shell,
+                *conditioning,
             ):
                 padded = {
                     "positions": positions,
@@ -806,6 +813,8 @@ class TrainingModel(torch.nn.Module):
                     "structure_centers": structure_centers,
                     "n_atoms": structure_centers.new_zeros(len(cells)),
                 }
+                if conditioning:
+                    padded["charge"], padded["spin_multiplicity"] = conditioning
                 if len(names) == 0:
                     predictions = this._predictions(
                         padded, positions, cells, (bulk, shell)
@@ -1012,7 +1021,12 @@ class TrainingModel(torch.nn.Module):
         mp = bm.invariant_message_passer
         element_embedding = bm.center_embedder(
             bm.species_to_species_index[batch["species"]]
-        ).unsqueeze(1)
+        )
+        if bm.system_conditioning is not None:
+            element_embedding = element_embedding + bm.system_conditioning(
+                batch["charge"], batch["spin_multiplicity"], batch["structure_centers"]
+            )
+        element_embedding = element_embedding.unsqueeze(1)
         radial = radial_layers[0]
         center_embedding = mp.rmsnorm(element_embedding)
         features = []

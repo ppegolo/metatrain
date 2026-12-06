@@ -4,6 +4,8 @@ import numpy as np
 import torch
 from torch.func import functional_call, grad
 
+from metatrain.pet.modules.conditioning import SystemConditioningEmbedding
+
 from .cg_coefficients import get_cg_coefficients
 from .cg_iterator import CGIterator
 from .layers import Linear, ProductFeatures
@@ -122,6 +124,11 @@ class BaseModel(torch.nn.Module):
             num_embeddings=len(self.atomic_types),
             embedding_dim=self.k_max_l[0],
         )
+        self.system_conditioning: Optional[SystemConditioningEmbedding] = None
+        if hypers["system_conditioning"]:
+            self.system_conditioning = SystemConditioningEmbedding(
+                self.k_max_l[0], hypers["max_charge"], hypers["max_spin_multiplicity"]
+            )
 
         # The message passing is invariant for the first layer
         self.invariant_message_passer = InvariantMessagePasser(
@@ -192,6 +199,8 @@ class BaseModel(torch.nn.Module):
             - center_indices: global center indices for all pairs [N_pairs]
             - neighbor_indices: global neighbor indices for all pairs [N_pairs]
             - structure_pairs: structure index for each pair [N_pairs]
+            - with ``system_conditioning``, charge and spin_multiplicity of each
+              structure [N_structures] and structure_centers [N_atoms]
         :return: Dictionary of predictions
         """
         device = batch["positions"].device
@@ -241,6 +250,10 @@ class BaseModel(torch.nn.Module):
         # calculate the center embeddings, based on the atomic types of the centers
         center_species_indices = self.species_to_species_index[batch["species"]]
         element_embedding = self.center_embedder(center_species_indices)
+        if self.system_conditioning is not None:
+            element_embedding = element_embedding + self.system_conditioning(
+                batch["charge"], batch["spin_multiplicity"], batch["structure_centers"]
+            )
         element_embedding = element_embedding.unsqueeze(1)  # add m dim
 
         # calculate spherical expansion
@@ -486,6 +499,9 @@ class GradientModel(torch.nn.Module):
                 "neighbor_indices": batch["neighbor_indices"],
                 "structure_pairs": batch["structure_pairs"],
             }
+            for key in ("charge", "spin_multiplicity", "structure_centers"):
+                if key in batch:
+                    strained_batch[key] = batch[key]
 
             predictions = functional_call(
                 self.module, (params, buffers), (strained_batch,)

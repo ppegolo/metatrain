@@ -94,7 +94,12 @@ class FastSPACE(torch.nn.Module):
         self.n_s, self.n_z, self.n_r = n_s, n_z, n_r
         self.fixed_types = atomic_types is not None
         self.max_pair_table_bytes = max_pair_table_gb * 2**30
-        self.pair = base_model.precomputer.num_neighbors_adaptive is None
+        # the per-pair tables fold the neighbor weights of the invariant layer, which
+        # depend on the atomic types alone without system conditioning
+        self.pair = (
+            base_model.precomputer.num_neighbors_adaptive is None
+            and base_model.system_conditioning is None
+        )
         self.pair_types: List[int] = [] if atomic_types is None else list(atomic_types)
         self.type_index = base_model.species_to_species_index
         self.radial_tables: List[RadialTables] = []
@@ -440,11 +445,16 @@ class FastSPACE(torch.nn.Module):
         bm.U_dict = {k: U.to(device=device, dtype=dtype) for k, U in bm.U_dict.items()}
         if self.pair and (not self.cuda_graphs or self._new_graph(batch)):
             self._update_types(batch["species"])
+        conditioning: Optional[torch.Tensor] = None
+        if bm.system_conditioning is not None:
+            conditioning = bm.system_conditioning(
+                batch["charge"], batch["spin_multiplicity"], batch["structure_centers"]
+            )
         if self.cuda_graphs:
-            return self._graphed_outputs(batch)
+            return self._graphed_outputs(batch, conditioning)
         batch = dict(batch)
         batch.update(zip(_PAIRS, self._sorted_pairs(batch), strict=True))
-        return self._outputs(batch["species"], self.precompute(batch))
+        return self._outputs(batch["species"], self.precompute(batch), conditioning)
 
     def _sorted_pairs(self, batch: Dict[str, torch.Tensor], pad: int = 0):
         """The pair tensors of the batch (``_PAIRS``) sorted by center, as the kernels
@@ -476,7 +486,9 @@ class FastSPACE(torch.nn.Module):
     def _new_graph(self, batch: Dict[str, torch.Tensor]) -> bool:
         return self._graph_key(batch) not in self.graphs
 
-    def _graphed_outputs(self, batch: Dict[str, torch.Tensor]):
+    def _graphed_outputs(
+        self, batch: Dict[str, torch.Tensor], conditioning: Optional[torch.Tensor]
+    ):
         """``forward`` replayed from a CUDA graph, without synchronizing with the
         device: the candidate pairs are padded to a size bucket, and the edges are all
         the candidate pairs, sorted with the rejected and padding ones after the
@@ -492,6 +504,8 @@ class FastSPACE(torch.nn.Module):
             structures,
             species,
         )
+        if conditioning is not None:
+            args = args + (conditioning,)
         if key not in self.graphs:
             output_keys: List[Tuple[str, int]] = []
 
@@ -521,7 +535,15 @@ class FastSPACE(torch.nn.Module):
         return key, self._sorted_pairs(batch, key[1] - len(batch["center_indices"]))
 
     def padded_outputs(
-        self, positions, cells, shifts, centers, neighbors, structures, species
+        self,
+        positions,
+        cells,
+        shifts,
+        centers,
+        neighbors,
+        structures,
+        species,
+        conditioning: Optional[torch.Tensor] = None,
     ):
         """The outputs of ``forward`` from the pairs of ``padded_pairs``, in operations
         whose shapes only depend on the size bucket and that do not synchronize with
@@ -529,7 +551,7 @@ class FastSPACE(torch.nn.Module):
         edges = self._all_pairs_edges(
             positions, cells, shifts, centers, neighbors, structures, species
         )
-        return self._outputs(species, edges)
+        return self._outputs(species, edges, conditioning)
 
     def _all_pairs_edges(
         self, positions, cells, shifts, centers, neighbors, structures, species
@@ -590,15 +612,16 @@ class FastSPACE(torch.nn.Module):
         )
         return index.to(self.sh_scale.dtype)
 
-    def _outputs(self, species, edges):
+    def _outputs(self, species, edges, conditioning: Optional[torch.Tensor] = None):
         bm = self.base
         index, sh, coords = edges[0]
 
         # first, invariant, message passing layer
         mp = bm.invariant_message_passer
-        element_embedding = bm.center_embedder(
-            bm.species_to_species_index[species]
-        ).unsqueeze(1)
+        element_embedding = bm.center_embedder(bm.species_to_species_index[species])
+        if conditioning is not None:
+            element_embedding = element_embedding + conditioning
+        element_embedding = element_embedding.unsqueeze(1)
         features = []
         if self.pair:
             W = []

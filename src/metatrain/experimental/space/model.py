@@ -25,6 +25,8 @@ from metatrain.experimental.space.modules.base_model import (
 from metatrain.experimental.space.modules.cg_coefficients import ClebschGordanReal
 from metatrain.experimental.space.modules.finetuning import apply_finetuning_strategy
 from metatrain.experimental.space.utils import systems_to_batch
+from metatrain.pet.model import _extract_charge_spin_multiplicity
+from metatrain.pet.modules.conditioning import SystemConditioningEmbedding
 from metatrain.utils.abc import ModelInterface, common_upgrade_checkpoint
 from metatrain.utils.architectures import get_default_hypers
 from metatrain.utils.data.atom_pair_helpers import check_no_atom_pair_targets
@@ -53,7 +55,7 @@ class SPACE(ModelInterface[ModelHypers]):
     """SPACE model: metatomic-based wrapper around ``BaseModel``
     and/or ``GradientModel``."""
 
-    __checkpoint_version__ = 7
+    __checkpoint_version__ = 8
     __supported_devices__ = ["cuda", "cpu"]
     __supported_dtypes__ = [torch.float32, torch.float64]
     __default_metadata__ = ModelMetadata(references={})
@@ -87,6 +89,9 @@ class SPACE(ModelInterface[ModelHypers]):
         self.l_max = len(self.k_max_l) - 1
 
         self.final_scaling = hypers["final_scaling"]
+        self.system_conditioning = bool(hypers["system_conditioning"])
+        self.max_charge = int(hypers["max_charge"])
+        self.max_spin_multiplicity = int(hypers["max_spin_multiplicity"])
 
         # the model is always capable of outputting the internal features, of which
         # only the lambda=0 ones are output
@@ -175,6 +180,22 @@ class SPACE(ModelInterface[ModelHypers]):
         # Convert systems to batch format
         neighbor_list_options = self.requested_neighbor_lists()[0]  # there is only one
         batch = systems_to_batch(systems, neighbor_list_options)
+        if self.system_conditioning:
+            charge, spin_multiplicity = _extract_charge_spin_multiplicity(
+                systems, device
+            )
+            if (charge.abs() > self.max_charge).any():
+                raise ValueError(
+                    f"charges must be in [{-self.max_charge}, {self.max_charge}]"
+                )
+            if (spin_multiplicity < 1).any() or (
+                spin_multiplicity > self.max_spin_multiplicity
+            ).any():
+                raise ValueError(
+                    f"spin multiplicities must be in [1, {self.max_spin_multiplicity}]"
+                )
+            batch["charge"] = charge
+            batch["spin_multiplicity"] = spin_multiplicity
 
         # compute sample labels from batch
         samples_values = torch.stack(
@@ -600,6 +621,14 @@ class SPACE(ModelInterface[ModelHypers]):
             self.cartesian_rank2_targets.remove(target_name)
         self.dataset_info.targets.pop(target_name, None)
         self.target_names.remove(target_name)
+
+    def requested_inputs(self) -> Dict[str, ModelOutput]:
+        if not self.system_conditioning:
+            return {}
+        return {
+            key: ModelOutput(unit="", sample_kind="system")
+            for key in SystemConditioningEmbedding.required_data_keys
+        }
 
     def requested_neighbor_lists(
         self,

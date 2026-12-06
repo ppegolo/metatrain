@@ -54,6 +54,7 @@ from metatrain.utils.neighbor_lists import (
 )
 from metatrain.utils.per_atom import average_by_num_atoms
 from metatrain.utils.scaler import get_remove_scale_transform
+from metatrain.utils.system_data import get_system_data_transform
 from metatrain.utils.transfer import batch_to
 from metatrain.utils.wrapper import MetatrainModel
 
@@ -511,6 +512,12 @@ class Trainer(TrainerInterface[TrainerHypers, ModelHypers]):
         )
         scaler = copy.deepcopy(model.scaler).to(dtype=torch.float64, device="cpu")
 
+        # charge and spin multiplicity, for a model conditioned on them
+        conditioning_keys = list(model.requested_inputs().keys())
+        conditioning_callables = (
+            [get_system_data_transform(conditioning_keys)] if conditioning_keys else []
+        )
+
         # Create collate functions:
         collate_fn_train = CollateFn(
             target_keys=list(train_targets.keys()),
@@ -518,6 +525,7 @@ class Trainer(TrainerInterface[TrainerHypers, ModelHypers]):
                 atomic_basis_transform,
                 inversion_augmenter.apply_random_augmentations,
                 get_system_with_neighbor_lists_transform(requested_neighbor_lists),
+                *conditioning_callables,
                 get_remove_additive_transform(additive_models, train_targets),
                 get_remove_scale_transform(scaler),
             ],
@@ -527,6 +535,7 @@ class Trainer(TrainerInterface[TrainerHypers, ModelHypers]):
             callables=[  # no augmentation for validation
                 atomic_basis_transform,
                 get_system_with_neighbor_lists_transform(requested_neighbor_lists),
+                *conditioning_callables,
                 get_remove_additive_transform(additive_models, train_targets),
                 get_remove_scale_transform(scaler),
             ],

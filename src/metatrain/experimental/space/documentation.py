@@ -242,6 +242,22 @@ class ModelHypers(TypedDict):
     zbl: bool = False
     """Whether to use the ZBL potential in the model."""
 
+    system_conditioning: bool = False
+    """Whether to condition the model on the total charge and spin multiplicity of
+    each system.
+
+    Their embedding, as in PET, is added to the species embedding of every atom. The
+    values are read from the ``charge`` and ``spin_multiplicity`` ``extra_data`` of the
+    systems; systems without them are neutral singlets. This disables the per-pair
+    tables of the fast inference path.
+    """
+
+    max_charge: int = 10
+    """Largest absolute total charge supported with ``system_conditioning``."""
+
+    max_spin_multiplicity: int = 10
+    """Largest spin multiplicity (2S+1) supported with ``system_conditioning``."""
+
 
 ##############################
 #  TRAINER HYPERPARAMETERS   #
