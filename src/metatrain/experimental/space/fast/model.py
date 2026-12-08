@@ -7,10 +7,12 @@ from ..modules.adaptive_cutoff import (
     DEFAULT_MIN_PROBE_CUTOFF,
     get_gaussian_cutoff_weights,
 )
+from ..modules.cg_iterator import GatedFeedForward
 from ..modules.tensor_product import (
     split_up_features,
 )
 from .edges import EdgeFeatures, NeighborCounts, PairGeometry, spherical_harmonics_scale
+from .feed_forward import FeedForward, FeedForwardWeights
 from .message import (
     EdgeIndex,
     EquivariantMessage,
@@ -135,6 +137,13 @@ class FastSPACE(torch.nn.Module):
             ]
             for mp in base_model.equivariant_message_passers
         ]
+        # per CG iterator, the folded weights of its feed-forward block, if any
+        self.ff_weights: Optional[List[FeedForwardWeights]] = None
+        if isinstance(base_model.gated_ff, GatedFeedForward):
+            self.ff_weights = [
+                FeedForwardWeights(ff, base_model.U_dict, dtype)
+                for ff in [base_model.gated_ff, *base_model.gated_ffs]
+            ]
         # the linear layers on the densities of the invariant layer, with their
         # normalization and the message scaling folded in
         mp = base_model.invariant_message_passer
@@ -285,7 +294,9 @@ class FastSPACE(torch.nn.Module):
         # with the cutoff on the MLP outputs, the radial functions are linear in s and
         # the (x, s) table is exact in s for all l
         one_d = [
-            n == 1 and not bm.precomputer.cutoff_after_mlp
+            n == 1
+            and not bm.precomputer.cutoff_after_mlp
+            and not bm.precomputer.gaussians
             for n in bm.precomputer.n_max_l
         ]
         self.pair = False
@@ -386,6 +397,8 @@ class FastSPACE(torch.nn.Module):
         for tables in self.radial_tables:
             tables.table_2d = fn(tables.table_2d)
             tables.table_1d = fn(tables.table_1d)
+        for weights in self.ff_weights or []:
+            weights.apply(fn)
         return super()._apply(fn, recurse)
 
     def precompute(self, batch: Dict[str, torch.Tensor]):
@@ -700,8 +713,8 @@ class FastSPACE(torch.nn.Module):
 
     def _node_update(self, block: int, features, pooled: Optional[List[torch.Tensor]]):
         """Per-atom part of a layer: residual message update, the CG iterations of
-        iterator ``block``, and the normalized, linearly transformed input of the next
-        message-passing layer, if any."""
+        iterator ``block`` and its feed-forward block, and the normalized, linearly
+        transformed input of the next message-passing layer, if any."""
         features = list(features)
         if pooled is not None:
             for g, weights in enumerate(self.message_weights[block - 1]):
@@ -729,6 +742,12 @@ class FastSPACE(torch.nn.Module):
         else:
             for g in range(len(features)):
                 features[g] = self._cg_chain(block, g, features[g])
+        if self.ff_weights is not None:
+            features = list(
+                FeedForward.apply(
+                    self.ff_weights[block], self.reduced_precision, *features
+                )
+            )
         if block == len(self.message_weights):
             return features, None
         h = [

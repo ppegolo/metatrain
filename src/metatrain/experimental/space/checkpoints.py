@@ -126,6 +126,21 @@ def model_update_v7_v8(checkpoint: dict) -> None:
     hypers["max_spin_multiplicity"] = 10
 
 
+def model_update_v8_v9(checkpoint: dict) -> None:
+    """
+    Update model checkpoint from version 8 to version 9.
+
+    Adds the ``radial_basis.gaussians``, ``gated_ff`` and ``ff_expansion_ratio``
+    hyperparameters, without Gaussians and feed-forward blocks, as before.
+
+    :param checkpoint: The checkpoint to update.
+    """
+    hypers = checkpoint["model_data"]["model_hypers"]
+    hypers["radial_basis"]["gaussians"] = 0
+    hypers["gated_ff"] = False
+    hypers["ff_expansion_ratio"] = 2
+
+
 #############################
 # TRAINER ###################
 #############################

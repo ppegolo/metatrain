@@ -181,6 +181,46 @@ def test_fast_message_cutoff(cuda_graphs, max_pair_table_gb):
     assert (f - f_ref).abs().max() / f_ref.abs().max() < 1e-4
 
 
+@pytest.mark.parametrize(
+    "adaptive, cuda_graphs, max_eigenvalue",
+    [
+        (True, False, 25.0),
+        (False, False, 25.0),
+        (False, True, 25.0),
+        (False, False, 40.0),
+    ],
+)
+def test_fast_gaussians_gated_ff(adaptive, cuda_graphs, max_eigenvalue):
+    # Gaussians in the radial tables, shared or per pair, and the feed-forward blocks,
+    # whose output layers start at zero and are made random here; l_max = 3 has a
+    # group padded with a zero order
+    hypers = {
+        "radial_basis": {
+            "gaussians": 16,
+            "cutoff_after_mlp": True,
+            "max_eigenvalue": max_eigenvalue,
+        },
+        "gated_ff": True,
+        "num_element_channels": 128 if max_eigenvalue == 25.0 else 16,
+    }
+    if not adaptive:
+        hypers.update(num_neighbors_adaptive=None, cutoff=4.0)
+    dtype = torch.float64
+    model = build_model(dtype, seed=3, **hypers).cuda().eval()
+    with torch.no_grad():
+        for p in model.parameters():
+            if not p.any():
+                p.normal_()
+    systems = [
+        make_system(water_box(n, seed=n), model, dtype, "cuda") for n in [27, 64]
+    ]
+    e_ref, f_ref = energy_forces(model, systems)
+    make_fast(model, compile=cuda_graphs, cuda_graphs=cuda_graphs).cuda()
+    e, f = energy_forces(model, systems)
+    assert ((e - e_ref).abs() / e_ref.abs()).max() < 1e-6
+    assert (f - f_ref).abs().max() / f_ref.abs().max() < 1e-4
+
+
 def test_fast_reduced_precision():
     # the default float32 path: float16 tensor product chains, TF32 linear layers and
     # truncated density tables, on a model with random weights

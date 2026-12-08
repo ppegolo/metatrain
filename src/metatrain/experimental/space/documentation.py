@@ -142,6 +142,12 @@ class RadialBasisHypers(TypedDict):
     every step; with the cutoff on the inputs, the edges in the cutoff region need the
     MLPs themselves, which take most of the training time."""
 
+    gaussians: int = 0
+    """Number of Gaussians of the scaled distance, spread over its domain ``[0, 10]``
+    and two spacings wide, added to the input of every radial MLP. Their input layer
+    starts at zero, so that the model starts as the one without them; the fast
+    inference path tabulates them with the rest of the radial functions."""
+
 
 ###########################
 #  MODEL HYPERPARAMETERS  #
@@ -235,6 +241,15 @@ class ModelHypers(TypedDict):
 
     tensor_product_expansion_ratio: int = 2
     """Expansion ratio for the tensor product iterations."""
+
+    gated_ff: bool = False
+    """Add a gated feed-forward block per atom after the tensor products of every GNN
+    layer: RMS normalization, a linear expansion of every order, SiLU on the scalars
+    and sigmoid gates computed from the scalars on the other orders, then a linear
+    projection, starting at zero, added to the features."""
+
+    ff_expansion_ratio: int = 2
+    """Expansion ratio of the gated feed-forward blocks."""
 
     heads: dict[str, Literal["linear", "mlp"]] = {}
     """Heads to use in the model, with options being "linear" or "mlp"."""

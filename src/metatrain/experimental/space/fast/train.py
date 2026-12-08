@@ -621,6 +621,11 @@ class TrainingModel(torch.nn.Module):
         cuda_graphs: bool = False,
     ) -> None:
         super().__init__()
+        if module.precomputer.gaussians or module.hypers["gated_ff"]:
+            raise NotImplementedError(
+                "the fast training path does not support radial_basis.gaussians or "
+                "gated_ff"
+            )
         self.module = module
         self.n_z = n_z
         self.n_x = nodes_per_knot * spline_intervals(module) + 1

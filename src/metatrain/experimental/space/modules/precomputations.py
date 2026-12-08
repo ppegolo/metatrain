@@ -30,9 +30,11 @@ class Precomputer(torch.nn.Module):
         num_neighbors_adaptive,
         cutoff_after_mlp: bool = False,
         message_cutoff: Optional[float] = None,
+        gaussians: int = 0,
     ):
         super().__init__()
         self.cutoff_after_mlp = cutoff_after_mlp
+        self.gaussians = gaussians
         if message_cutoff is not None:
             if num_neighbors_adaptive is not None or not cutoff_after_mlp:
                 raise ValueError(
@@ -157,10 +159,17 @@ class Precomputer(torch.nn.Module):
         radial_functions = torch.where(
             x.unsqueeze(1) < 10.0, self.spliner.compute(capped_x), 0.0
         )
+        gaussians = torch.where(
+            x.unsqueeze(1) < 10.0, gaussian_basis(capped_x, self.gaussians), 0.0
+        )
         cutoff_multiplier = cutoff_func(r, pair_cutoffs, self.cutoff_width)
         if not self.cutoff_after_mlp:
             radial_functions = radial_functions * cutoff_multiplier.unsqueeze(1)
-        radial_basis = torch.split(radial_functions, self.n_max_l, dim=1)
+            gaussians = gaussians * cutoff_multiplier.unsqueeze(1)
+        radial_basis = [
+            torch.cat([phi, gaussians], dim=1)
+            for phi in torch.split(radial_functions, self.n_max_l, dim=1)
+        ]
         message_cutoff_multiplier = cutoff_multiplier
         if self.message_r_cut < self.r_cut:
             message_cutoff_multiplier = cutoff_func(
@@ -177,6 +186,16 @@ class Precomputer(torch.nn.Module):
             cutoff_multiplier,
             message_cutoff_multiplier,
         )
+
+
+def gaussian_basis(x: torch.Tensor, n: int) -> torch.Tensor:
+    """``n`` Gaussians of the scaled distances ``x`` [N_pairs], centred uniformly on
+    the domain [0, 10] of the radial basis and two spacings wide: [N_pairs, n]."""
+    if n == 0:
+        return x.new_zeros((len(x), 0))
+    centers = torch.linspace(0.0, 10.0, n, dtype=x.dtype, device=x.device)
+    width = 2.0 * 10.0 / (n - 1)
+    return torch.exp(-0.5 * ((x.unsqueeze(1) - centers) / width) ** 2)
 
 
 def get_cartesian_vectors(

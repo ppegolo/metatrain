@@ -7,7 +7,7 @@ from torch.func import functional_call, grad
 from metatrain.pet.modules.conditioning import SystemConditioningEmbedding
 
 from .cg_coefficients import get_cg_coefficients
-from .cg_iterator import CGIterator
+from .cg_iterator import CGIterator, GatedFeedForward, NoFeedForward
 from .layers import Linear, ProductFeatures
 from .message_passing import EquivariantMessagePasser, InvariantMessagePasser
 from .precomputations import Precomputer
@@ -74,11 +74,14 @@ class BaseModel(torch.nn.Module):
             num_neighbors_adaptive=hypers["num_neighbors_adaptive"],
             cutoff_after_mlp=hypers["radial_basis"]["cutoff_after_mlp"],
             message_cutoff=hypers["message_cutoff"],
+            gaussians=hypers["radial_basis"]["gaussians"],
         )
 
         # representation sizes
         n_max = self.precomputer.n_max_l
         self.l_max = len(n_max) - 1
+        # inputs of the radial MLPs: the basis of each order, then the Gaussians
+        radial_inputs = [n + self.precomputer.gaussians for n in n_max]
         n_channels = hypers["num_element_channels"]
         self.k_max_l = _make_k_max_l(
             n_max=n_max,
@@ -134,7 +137,7 @@ class BaseModel(torch.nn.Module):
         self.invariant_message_passer = InvariantMessagePasser(
             self.atomic_types,
             hypers["message_scaling"],
-            self.precomputer.n_max_l,
+            radial_inputs,
             self.k_max_l,
             radial_mlp_depth=hypers["radial_basis"]["mlp_depth"],
             mlp_expansion_ratio=hypers["radial_basis"]["mlp_expansion_ratio"],
@@ -159,7 +162,7 @@ class BaseModel(torch.nn.Module):
         generalized_cg_iterators: List[CGIterator] = []
         for _ in range(self.num_gnn_layers - 1):
             equivariant_message_passer = EquivariantMessagePasser(
-                self.precomputer.n_max_l,
+                radial_inputs,
                 self.k_max_l,
                 hypers["message_scaling"],
                 radial_mlp_depth=hypers["radial_basis"]["mlp_depth"],
@@ -176,6 +179,17 @@ class BaseModel(torch.nn.Module):
             equivariant_message_passers
         )
         self.generalized_cg_iterators = torch.nn.ModuleList(generalized_cg_iterators)
+
+        # the feed-forward blocks after the first CG iterator and after the others
+        def feed_forward() -> torch.nn.Module:
+            if hypers["gated_ff"]:
+                return GatedFeedForward(self.k_max_l, hypers["ff_expansion_ratio"])
+            return NoFeedForward()
+
+        self.gated_ff = feed_forward()
+        self.gated_ffs = torch.nn.ModuleList(
+            [feed_forward() for _ in range(self.num_gnn_layers - 1)]
+        )
 
         # Heads and last layers
         self.head_types = self.hypers["heads"]
@@ -278,11 +292,13 @@ class BaseModel(torch.nn.Module):
 
         # first CG iteration
         features = self.cg_iterator(features, self.U_dict)
+        features = self.gated_ff(features, self.U_dict)
 
         # subsequent GNN layers
-        for message_passer, generalized_cg_iterator in zip(
+        for message_passer, generalized_cg_iterator, gated_ff in zip(
             self.equivariant_message_passers,
             self.generalized_cg_iterators,
+            self.gated_ffs,
             strict=True,
         ):
             features = message_passer(
@@ -295,6 +311,7 @@ class BaseModel(torch.nn.Module):
                 message_cutoff,
             )
             features = generalized_cg_iterator(features, self.U_dict)
+            features = gated_ff(features, self.U_dict)
 
         # convert back to the spherical/coupled basis
         features = couple_features_all(

@@ -29,16 +29,21 @@ def _mlp(sequential, h):
 def _radial_function(base_model):
     """g(x, s) = concatenation over layers and l of MLP_l(phi_l(x) * s), or of
     MLP_l(phi_l(x)) * s with the cutoff on the MLP outputs."""
+    from ..modules.precomputations import gaussian_basis
+
     spliner = base_model.precomputer.spliner
     n_max_l = base_model.precomputer.n_max_l
+    gaussians = base_model.precomputer.gaussians
     after = base_model.precomputer.cutoff_after_mlp
     mlps = radial_mlps(base_model)
 
     def g(x, s):
         phi = spliner.compute(x)
+        extra = gaussian_basis(x, gaussians)
         if not after:
             phi = phi * s.unsqueeze(1)
-        phi_l = torch.split(phi, n_max_l, dim=1)
+            extra = extra * s.unsqueeze(1)
+        phi_l = [torch.cat([p, extra], dim=1) for p in torch.split(phi, n_max_l, dim=1)]
         out = torch.cat(
             [
                 _mlp(mlp.radial_mlps[str(l)], phi_l[l])
@@ -96,14 +101,15 @@ def build_radial_table(base_model, n_u: int, n_s: int):
 
 def z_ranges(base_model, n_samples: int = 100001) -> List[Tuple[float, float]]:
     """Range of z = phi_l(x) s over x in [0, X_MAX) and s in [0, 1], for each l whose
-    radial MLP has a single input; (0, 0) for the others."""
+    radial MLP has a single input (a single basis function and no Gaussians); (0, 0)
+    for the others."""
     pc = base_model.precomputer
     x = torch.linspace(0.0, X_MAX, n_samples, dtype=torch.float64)[:-1]
     spliner = copy.deepcopy(pc.spliner).to(torch.float64)
     phi = torch.split(spliner.compute(x.to(pc.lengthscales.device)), pc.n_max_l, dim=1)
     ranges = []
     for n, phi_l in zip(pc.n_max_l, phi, strict=True):
-        if n != 1:
+        if n != 1 or pc.gaussians:
             ranges.append((0.0, 0.0))
             continue
         lo, hi = min(0.0, phi_l.min().item()), max(0.0, phi_l.max().item())
@@ -128,7 +134,7 @@ def build_radial_table_1d(base_model, n_z: int):
     columns = []
     for mlp in radial_mlps(base_model):
         for l, n in enumerate(base_model.precomputer.n_max_l):  # noqa: E741
-            if n != 1:
+            if n != 1 or base_model.precomputer.gaussians:
                 continue
             lo, hi = ranges[l]
 
