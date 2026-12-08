@@ -8,7 +8,9 @@ metatomic Systems or TensorMaps. The scaler and additive (composition) models of
 checkpoint act on the energy of each atom as an affine function of its atomic type,
 fitted against the full model whenever the atomic types change. A model conditioned on
 the total charge and spin multiplicity reads them from ``atoms.info`` (``charge`` and
-``spin_multiplicity``, by default a neutral singlet).
+``spin_multiplicity``, by default a neutral singlet). The stress of periodic systems is
+the virial (positions times the gradient of the energy with respect to them, plus the
+same for the cell) divided by the volume.
 """
 
 from typing import Any, Dict, Optional
@@ -17,6 +19,7 @@ import numpy as np
 import torch
 import vesin.metatomic
 from ase.calculators.calculator import Calculator, all_changes
+from ase.stress import full_3x3_to_voigt_6_stress
 from metatensor.torch import Labels, TensorBlock, TensorMap
 from metatomic.torch import ModelOutput, NeighborListOptions, System
 
@@ -37,7 +40,7 @@ class SPACECalculator(Calculator):
     :param kwargs: keyword arguments of the ASE ``Calculator``
     """
 
-    implemented_properties = ["energy", "energies", "forces"]
+    implemented_properties = ["energy", "energies", "forces", "stress"]
 
     def __init__(
         self,
@@ -127,7 +130,8 @@ class SPACECalculator(Calculator):
             self._graphs[key] = self._capture(positions, [p.clone() for p in pairs])
         else:
             _, _, cell, static, _, _ = self._graphs[key]
-            cell.copy_(self._cell)
+            with torch.no_grad():
+                cell.copy_(self._cell)
             for old, new in zip(static, pairs, strict=True):
                 old.copy_(new)
         self.fast.pairs_cache = None
@@ -136,7 +140,7 @@ class SPACECalculator(Calculator):
     def _capture(self, positions, pairs):
         centers, neighbors, shifts, structures = pairs
         static_positions = positions.clone().requires_grad_(True)
-        cell = self._cell.clone()
+        cell = self._cell.clone().requires_grad_(True)
         conditioning: Optional[torch.Tensor] = None
         if self._conditioning:
             conditioning = self.fast.base.system_conditioning(
@@ -157,10 +161,14 @@ class SPACECalculator(Calculator):
                 conditioning,
             )["energy"][0].reshape(len(self._types))
             energies = self._atom_scale * raw + self._atom_shift
-            (gradient,) = torch.autograd.grad(energies.sum(), static_positions)
+            gradient, cell_gradient = torch.autograd.grad(
+                energies.sum(), [static_positions, cell]
+            )
+            virial = _virial(static_positions, gradient, cell, cell_gradient)
             energies = energies.detach().double()
             forces = -gradient.double().reshape(-1)
-            return torch.cat([forces, energies.sum().reshape(1)]), energies
+            stress = virial.reshape(-1) / torch.linalg.det(cell.detach()).abs()
+            return torch.cat([forces, energies.sum().reshape(1), stress]), energies
 
         for _ in range(3):
             run()
@@ -290,20 +298,27 @@ class SPACECalculator(Calculator):
                 static_positions.copy_(torch.from_numpy(positions))
             graph.replay()
             out = out.cpu().numpy()
-            self.results = {"energy": float(out[-1]), "forces": out[:-1].reshape(-1, 3)}
+            n = 3 * len(positions)
+            self.results = {
+                "energy": float(out[n]),
+                "forces": out[:n].reshape(-1, 3),
+            }
             if properties is not None and "energies" in properties:
                 self.results["energies"] = energies.cpu().numpy()
-            return
-
-        gpu_positions = torch.tensor(
-            positions, dtype=torch.float32, device=self.device, requires_grad=True
-        )
-        energies, gradient = self._energies_gradient(gpu_positions)
-        self.results = {
-            "energy": energies.double().sum().item(),
-            "energies": energies.double().cpu().numpy(),
-            "forces": -gradient.double().cpu().numpy(),
-        }
+            stress = out[n + 1 :].reshape(3, 3)
+        else:
+            gpu_positions = torch.tensor(
+                positions, dtype=torch.float32, device=self.device, requires_grad=True
+            )
+            energies, gradient, virial = self._energies_gradient(gpu_positions, True)
+            self.results = {
+                "energy": energies.double().sum().item(),
+                "energies": energies.double().cpu().numpy(),
+                "forces": -gradient.double().cpu().numpy(),
+            }
+            stress = virial.cpu().numpy() / abs(np.linalg.det(cell))
+        if pbc.all():
+            self.results["stress"] = full_3x3_to_voigt_6_stress(stress)
 
     def compute_tensors(self, positions: torch.Tensor):
         """Energy and forces [N, 3], float64 tensors on the device, at ``positions``
@@ -324,14 +339,35 @@ class SPACECalculator(Calculator):
         with torch.no_grad():
             static_positions.copy_(positions)
         graph.replay()
-        return out[-1].clone(), out[:-1].reshape(-1, 3).clone()
+        n = 3 * len(positions)
+        return out[n].clone(), out[:n].reshape(-1, 3).clone()
 
-    def _energies_gradient(self, gpu_positions):
+    def _energies_gradient(self, gpu_positions, virial: bool = False):
         """Energies of the atoms and gradient of their sum with respect to the
-        positions, without a CUDA graph."""
+        positions, and with ``virial`` the virial, without a CUDA graph."""
+        batch = dict(self._batch)
+        batch["cells"] = batch["cells"].clone().requires_grad_(virial)
         energies = (
-            self._atom_scale * self._raw_energies(gpu_positions, self._batch)
+            self._atom_scale * self._raw_energies(gpu_positions, batch)
             + self._atom_shift
         )
-        (gradient,) = torch.autograd.grad(energies.sum(), gpu_positions)
-        return energies.detach(), gradient
+        if not virial:
+            (gradient,) = torch.autograd.grad(energies.sum(), gpu_positions)
+            return energies.detach(), gradient
+        gradient, cell_gradient = torch.autograd.grad(
+            energies.sum(), [gpu_positions, batch["cells"]]
+        )
+        return (
+            energies.detach(),
+            gradient,
+            _virial(gpu_positions, gradient, batch["cells"][0], cell_gradient[0]),
+        )
+
+
+def _virial(positions, gradient, cell, cell_gradient) -> torch.Tensor:
+    """The derivative of the energy with respect to a strain of the positions and the
+    cell, from its gradients with respect to them, in float64."""
+    return (
+        positions.detach().double().T @ gradient.double()
+        + cell.detach().double().T @ cell_gradient.double()
+    )
