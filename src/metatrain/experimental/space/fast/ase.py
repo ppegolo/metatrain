@@ -124,9 +124,12 @@ class SPACECalculator(Calculator):
         here if it is new."""
         key, pairs = self.fast.padded_pairs(self._batch)
         if key not in self._graphs:
-            # at most two graphs, each with the memory of a whole step, are kept
-            for other in list(self._graphs)[:-1]:
-                del self._graphs[other]
+            # at most four graphs, each with the memory of a whole step, are kept; they
+            # are freed all together, since replaying a graph after freeing another one
+            # can read freed memory
+            if len(self._graphs) == 4:
+                self._graph = None
+                self._graphs = {}
             self._graphs[key] = self._capture(positions, [p.clone() for p in pairs])
         else:
             _, _, cell, static, _, _ = self._graphs[key]
