@@ -26,6 +26,7 @@ import triton.language as tl
 from torch.func import jvp
 
 from ..modules.adaptive_cutoff import get_adaptive_cutoffs
+from ..modules.precomputations import gaussian_basis
 from ..modules.tensor_product import couple_features_all, uncouple_features_all
 from .model import _cutoff
 from .radial import X_MAX, spline_intervals, z_ranges
@@ -621,11 +622,6 @@ class TrainingModel(torch.nn.Module):
         cuda_graphs: bool = False,
     ) -> None:
         super().__init__()
-        if module.precomputer.gaussians or module.hypers["gated_ff"]:
-            raise NotImplementedError(
-                "the fast training path does not support radial_basis.gaussians or "
-                "gated_ff"
-            )
         self.module = module
         self.n_z = n_z
         self.n_x = nodes_per_knot * spline_intervals(module) + 1
@@ -897,38 +893,59 @@ class TrainingModel(torch.nn.Module):
             + torch.exp(pc.lengthscales[species[neighbors]])
         )
         inside = x < 10.0
-        phi = pc.spliner.compute(torch.where(inside, x, 5.0))
+        capped = torch.where(inside, x, 5.0)
+        phi = pc.spliner.compute(capped)
         phi = torch.where(inside.unsqueeze(1), phi, 0.0)
+        gaussians = torch.where(
+            inside.unsqueeze(1), gaussian_basis(capped, pc.gaussians), 0.0
+        )
         s = _cutoff(r, pair_cutoffs, pc.cutoff_width)
         if not pc.cutoff_after_mlp:
             phi = phi * s.unsqueeze(1)
+            gaussians = gaussians * s.unsqueeze(1)
         # cutoff of the layers after the first one
         s = [s, _cutoff(r, pair_cutoffs.clamp(max=pc.message_r_cut), pc.cutoff_width)]
         sh = spherical_harmonics(vectors, pc.spherical_harmonics.F, self.module.l_max)
-        return graph, sh, list(torch.split(phi, pc.n_max_l, dim=1)), x, s
+        radial_basis = [
+            torch.cat([p, gaussians], dim=1)
+            for p in torch.split(phi, pc.n_max_l, dim=1)
+        ]
+        return graph, sh, radial_basis, x, s
 
     def _grids(self, device) -> List[Tuple[torch.Tensor, torch.Tensor]]:
         """For each l, the inputs of its radial MLPs at the table nodes and their
-        derivatives along the table, per node step, in float64: phi_l(x) on the x grid
-        if l has several basis functions, z on the z grid otherwise."""
+        derivatives along the table, per node step, in float64: phi_l(x) and the
+        Gaussians of x on the x grid if l has several inputs, z on the z grid
+        otherwise."""
         if device not in self.grids:
             pc = self.module.precomputer
             spliner = copy.deepcopy(pc.spliner).to(device=device, dtype=torch.float64)
             x = torch.linspace(0.0, X_MAX, self.n_x, dtype=torch.float64, device=device)
             x = x.clamp(max=X_MAX - 1e-9)
+
+            def inputs(x):
+                return torch.cat(
+                    [spliner.compute(x), gaussian_basis(x, pc.gaussians)], 1
+                )
+
             with torch.no_grad():
-                phi, dphi = jvp(spliner.compute, (x,), (torch.ones_like(x),))
+                phi, dphi = jvp(inputs, (x,), (torch.ones_like(x),))
             dphi = dphi * (X_MAX / (self.n_x - 1))
             t = torch.linspace(0.0, 1.0, self.n_z, dtype=torch.float64, device=device)
             grids = []
             columns = 0
+            extra = slice(sum(pc.n_max_l), None)
             for n, (lo, hi) in zip(pc.n_max_l, self.z_ranges, strict=True):
-                if n == 1 and not pc.cutoff_after_mlp:
+                if n == 1 and not pc.gaussians and not pc.cutoff_after_mlp:
                     z = (lo + (hi - lo) * t).unsqueeze(1)
                     grids.append((z, torch.full_like(z, (hi - lo) / (self.n_z - 1))))
                 else:
+                    own = slice(columns, columns + n)
                     grids.append(
-                        (phi[:, columns : columns + n], dphi[:, columns : columns + n])
+                        (
+                            torch.cat([phi[:, own], phi[:, extra]], 1),
+                            torch.cat([dphi[:, own], dphi[:, extra]], 1),
+                        )
                     )
                 columns += n
             self.grids[device] = grids
@@ -944,7 +961,7 @@ class TrainingModel(torch.nn.Module):
     ):
         """The outputs of the radial MLPs of all layers, [E, k_l] for each layer and
         l, with ``s`` the cutoff values of the first layer and of the following ones:
-        from per-step tables, a cubic in z for the l with a single basis function, a
+        from per-step tables, a cubic in z for the l whose MLP has a single input, a
         cubic in x for the others at s = 1, and from the MLPs for the others at
         s < 1. Without ``tables``, all come from the MLPs."""
         bm = self.module
@@ -984,7 +1001,8 @@ class TrainingModel(torch.nn.Module):
             table = _radial_table([mlp.radial_mlps[str(l)] for mlp in mlps], u, du).to(
                 dtype
             )
-            if n == 1:
+            single = n == 1 and not bm.precomputer.gaussians
+            if single:
                 lo, hi = self.z_ranges[l]
                 q = (radial_basis[l][:, 0] - lo) * ((self.n_z - 1) / (hi - lo))
             else:
@@ -994,7 +1012,7 @@ class TrainingModel(torch.nn.Module):
                 from_table = _evaluate_table(
                     table[:, :, k * width : (k + 1) * width], q
                 )
-                if n == 1:
+                if single:
                     radial[k].append(from_table)
                     continue
                 exact = _radial_mlp(
@@ -1050,10 +1068,12 @@ class TrainingModel(torch.nn.Module):
             features, bm.k_max_l, U_dict, bm.l_max, bm.padded_l_list
         )
         features = cg_iterator(bm.cg_iterator, features, U_dict)
+        features = bm.gated_ff(features, U_dict)
 
-        for mp, iterator, radial in zip(
+        for mp, iterator, gated_ff, radial in zip(
             bm.equivariant_message_passers,
             bm.generalized_cg_iterators,
+            bm.gated_ffs,
             radial_layers[1:],
             strict=True,
         ):
@@ -1083,6 +1103,7 @@ class TrainingModel(torch.nn.Module):
                 fi + fo for fi, fo in zip(features_in, features_out, strict=True)
             ]
             features = cg_iterator(iterator, features, U_dict)
+            features = gated_ff(features, U_dict)
 
         features = couple_features_all(features, U_dict, bm.l_max, bm.padded_l_list)
         return _readout(bm, features)

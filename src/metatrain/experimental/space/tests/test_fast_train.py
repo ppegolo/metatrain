@@ -34,6 +34,17 @@ HYPERS = {
         "message_cutoff": 3.0,
         "radial_basis": {"cutoff_after_mlp": True},
     },
+    "gaussians": {
+        "num_neighbors_adaptive": None,
+        "cutoff": 4.0,
+        "radial_basis": {"gaussians": 8},
+    },
+    "gaussians_after_mlp": {
+        "num_neighbors_adaptive": None,
+        "cutoff": 4.0,
+        "radial_basis": {"gaussians": 8, "cutoff_after_mlp": True},
+    },
+    "gated_ff": {"num_neighbors_adaptive": None, "cutoff": 4.0, "gated_ff": True},
 }
 
 OUTPUTS = {
@@ -63,6 +74,12 @@ def test_training_model_matches_gradient_model(hypers):
         build_model(dtype, seed=3, atomic_types=(1, 8, 22, 38), **HYPERS[hypers]).cuda()
         for _ in range(2)
     )
+    # the feed-forward projections start at zero, which would hide the blocks
+    for m in (model, fast):
+        generator = torch.Generator().manual_seed(4)
+        for name, p in m.named_parameters():
+            if "gated_ff" in name and not p.any():
+                p.data = 0.1 * torch.randn(p.shape, generator=generator).to(p)
     model.module = model.gradient_model
     fast.module = TrainingModel(fast.gradient_model.module)
     systems = [
@@ -75,12 +92,17 @@ def test_training_model_matches_gradient_model(hypers):
     # the radial functions come from cubic tables, to ~1e-7 relative
     for a, b, tol in zip(result[:3], reference[:3], [1e-9, 1e-6, 1e-6], strict=True):
         assert (a - b).abs().max() < tol * b.abs().max()
+    scale = max(g.abs().max() for g in reference[3].values() if g.numel())
     for name, g in reference[3].items():
         if g.numel() == 0:
             continue
         if name not in result[3]:
             # parameters of empty feature groups
             assert g.count_nonzero() == 0, name
+            continue
+        if g.abs().max() < 1e-12 * scale:
+            # e.g. the orders above 0 of the last feed-forward, which the energy ignores
+            assert result[3][name].abs().max() < 1e-12 * scale, name
             continue
         assert (result[3][name] - g).abs().max() < 1e-6 * g.abs().max(), name
 
