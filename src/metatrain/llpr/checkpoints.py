@@ -294,3 +294,14 @@ def trainer_update_v6_v7(checkpoint: dict) -> None:
         train_hypers = checkpoint["train_hypers"]
         if "distributed" in train_hypers and train_hypers["distributed"] is None:
             train_hypers.pop("distributed")
+
+
+def trainer_update_v7_v8(checkpoint: dict) -> None:
+    """
+    Update trainer checkpoint from version 7 to version 8
+    (addition of ``whitened_ensemble_training``).
+
+    :param checkpoint: The checkpoint to update.
+    """
+    if "train_hypers" in checkpoint:
+        checkpoint["train_hypers"]["whitened_ensemble_training"] = False

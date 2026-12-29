@@ -14,7 +14,7 @@ from metatomic.torch import (
 from metatomic.torch.o3 import random_transformations
 
 from metatrain.llpr.model import LLPRUncertaintyModel
-from metatrain.llpr.trainer import calibrate, compute_covariance
+from metatrain.llpr.trainer import _WhitenedEnsemble, calibrate, compute_covariance
 from metatrain.pet import PET
 from metatrain.utils import io
 from metatrain.utils.architectures import get_default_hypers
@@ -393,6 +393,50 @@ def test_last_layer_depending_on_atomic_type_with_a_type_missing():
         _check_ensemble_variance(
             outputs[ENSEMBLE].block(key), block.values.detach(), n_ens
         )
+
+
+def test_whitened_ensemble():
+    """Check the gradients of the whitened weights, and the weights they give."""
+    dataset_info = atomic_basis_dataset_info()
+    model = wrap_backbone(
+        dummy_backbone(dataset_info, shared=True, per_type=True),
+        dataset_info,
+        ensembles=True,
+    )
+    systems = make_systems(model.model, 8)
+    fit_llpr(model, systems)
+    model.generate_ensemble()
+    outputs = {ENSEMBLE: ModelOutput(sample_kind="atom")}
+
+    def loss():
+        blocks = model(systems, outputs)[ENSEMBLE].blocks()
+        return sum(torch.sum(torch.nan_to_num(block.values) ** 3) for block in blocks)
+
+    whitened = _WhitenedEnsemble(model)
+    loss().backward()
+    whitened.whiten_gradients()
+
+    step = 1e-6
+    generator = torch.Generator().manual_seed(0)
+    directions = [
+        torch.randn(v.shape, dtype=v.dtype, generator=generator)
+        for v in whitened.whitened
+    ]
+    expected = sum(
+        torch.sum(v.grad * d)
+        for v, d in zip(whitened.whitened, directions, strict=True)
+        if v.grad is not None
+    )
+    values = []
+    for sign in (1, -2):
+        with torch.no_grad():
+            for v, d in zip(whitened.whitened, directions, strict=True):
+                v += sign * step * d
+        whitened.update_weights()
+        values.append(loss().detach())
+    torch.testing.assert_close(
+        (values[0] - values[1]) / (2 * step), expected, rtol=1e-5, atol=0.0
+    )
 
 
 @pytest.mark.usefixtures("dummy_architecture")

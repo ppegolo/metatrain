@@ -1254,14 +1254,26 @@ class _TargetLLPR(torch.nn.Module):
             values = values.reshape(-1, values.shape[-1]).to(torch.float64)
             covariance.covariance += values.T @ values
 
-    def sample_ensemble(self) -> None:
-        """Sample the weights of the ensemble members."""
-        for index, layer in enumerate(self.ensemble_layers):
+    def ensemble_choleskys(self) -> List[torch.Tensor]:
+        """The Cholesky factor of the covariance of the features of each ensemble layer.
+
+        :return: the Cholesky factors.
+        """
+        choleskys = []
+        for index in range(len(self.ensemble_layers)):
             group = index // len(self.core_layout)
             feature_index = self.feature_indices[index % len(self.core_layout)]
-            cholesky = self.covariances[
+            covariance = self.covariances[
                 group * self.num_feature_blocks + feature_index
-            ].cholesky
+            ]
+            choleskys.append(covariance.cholesky)
+        return choleskys
+
+    def sample_ensemble(self) -> None:
+        """Sample the weights of the ensemble members."""
+        for layer, cholesky in zip(
+            self.ensemble_layers, self.ensemble_choleskys(), strict=True
+        ):
             z = torch.randn(
                 (layer.in_features, layer.out_features),
                 device=cholesky.device,

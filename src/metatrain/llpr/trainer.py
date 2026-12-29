@@ -88,7 +88,7 @@ def get_scheduler(
 
 
 class Trainer(TrainerInterface[TrainerHypers, ModelHypers]):
-    __checkpoint_version__ = 7
+    __checkpoint_version__ = 8
 
     def __init__(self, hypers: TrainerHypers) -> None:
         super().__init__(hypers)
@@ -335,17 +335,21 @@ class Trainer(TrainerInterface[TrainerHypers, ModelHypers]):
             for grad, ginfo in info["gradients"].items():
                 logging.info(f"\t{name}::{grad}: {ginfo}")
 
+        parameters = list(model.parameters())
+        whitened_ensemble = None
+        if self.hypers["whitened_ensemble_training"]:
+            whitened_ensemble = _WhitenedEnsemble(llpr_model)
+            parameters = whitened_ensemble.replace_weights(parameters)
+
         # Create an optimizer
         if self.hypers["weight_decay"] is not None:
             optimizer = torch.optim.AdamW(
-                model.parameters(),
+                parameters,
                 lr=self.hypers["learning_rate"],
                 weight_decay=self.hypers["weight_decay"],
             )
         else:
-            optimizer = torch.optim.Adam(
-                model.parameters(), lr=self.hypers["learning_rate"]
-            )
+            optimizer = torch.optim.Adam(parameters, lr=self.hypers["learning_rate"])
 
         if self.optimizer_state_dict is not None:
             optimizer.load_state_dict(self.optimizer_state_dict)
@@ -419,10 +423,14 @@ class Trainer(TrainerInterface[TrainerHypers, ModelHypers]):
                         train_loss_batch += 0.0 * param.sum()
 
                 train_loss_batch.backward()
+                if whitened_ensemble is not None:
+                    whitened_ensemble.whiten_gradients()
                 torch.nn.utils.clip_grad_norm_(
-                    model.parameters(), self.hypers["grad_clip_norm"]
+                    parameters, self.hypers["grad_clip_norm"]
                 )
                 optimizer.step()
+                if whitened_ensemble is not None:
+                    whitened_ensemble.update_weights()
                 lr_scheduler.step()
 
                 if is_distributed:
@@ -674,6 +682,66 @@ def _apply_ensemble_training_strategy(
             param.requires_grad = False
 
     return model
+
+
+class _WhitenedEnsemble:
+    """The ensemble weights in the basis of the whitened last-layer features.
+
+    The weights ``W`` of each ensemble layer are parametrized as ``W = V L^-1``, with
+    ``L`` the Cholesky factor of the covariance of the features of the layer.
+
+    :param model: the LLPR model, with its ensemble weights.
+    """
+
+    def __init__(self, model: LLPRUncertaintyModel) -> None:
+        self.weights: List[torch.nn.Parameter] = []
+        self.choleskys: List[torch.Tensor] = []
+        self.whitened: List[torch.nn.Parameter] = []
+        for target in model.targets.values():
+            for layer, cholesky in zip(
+                target.ensemble_layers, target.ensemble_choleskys(), strict=True
+            ):
+                cholesky = cholesky.to(torch.float64)
+                whitened = layer.weight.detach().to(torch.float64) @ cholesky
+                self.weights.append(layer.weight)
+                self.choleskys.append(cholesky)
+                self.whitened.append(torch.nn.Parameter(whitened.to(layer.weight)))
+
+    def replace_weights(
+        self, parameters: List[torch.nn.Parameter]
+    ) -> List[torch.nn.Parameter]:
+        """Replace the ensemble weights with the whitened ones.
+
+        :param parameters: the parameters of the model.
+        :return: the parameters to optimize.
+        """
+        whitened = {id(w): v for w, v in zip(self.weights, self.whitened, strict=True)}
+        return [whitened.get(id(p), p) for p in parameters]
+
+    def whiten_gradients(self) -> None:
+        """Move the gradients of the weights to the whitened weights."""
+        for w, cholesky, v in zip(
+            self.weights, self.choleskys, self.whitened, strict=True
+        ):
+            if w.grad is None:  # layer without outputs
+                continue
+            gradient = torch.linalg.solve_triangular(
+                cholesky, w.grad.to(torch.float64).T, upper=False
+            ).T
+            v.grad = gradient.to(v)
+            w.grad = None
+
+    @torch.no_grad()
+    def update_weights(self) -> None:
+        """Update the weights from the whitened weights."""
+        for w, cholesky, v in zip(
+            self.weights, self.choleskys, self.whitened, strict=True
+        ):
+            w.copy_(
+                torch.linalg.solve_triangular(
+                    cholesky.T, v.to(torch.float64).T, upper=True
+                ).T
+            )
 
 
 def compute_covariance(

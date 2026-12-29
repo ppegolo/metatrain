@@ -33,6 +33,9 @@ Fixed
 Added
 #####
 
+- LLPR ensembles can be trained in the basis of the whitened last-layer features, with
+  ``whitened_ensemble_training``. This converges in fewer epochs and to a lower loss.
+
 Changed
 #######
 

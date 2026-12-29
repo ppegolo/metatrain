@@ -110,6 +110,17 @@ class TrainerHypers(TypedDict):
     In that case, only uncertainties calculated as standard deviations over the ensemble
     members (``ensemble`` outputs) will be meaningful."""
 
+    whitened_ensemble_training: bool = False
+    r"""Whether to train the ensemble weights :math:`\boldsymbol{\mathrm{W}}` in the
+    basis of the whitened last-layer features. The optimizer then updates
+    :math:`\boldsymbol{\mathrm{V}} = \boldsymbol{\mathrm{W}} \boldsymbol{\mathrm{L}}`,
+    where :math:`\boldsymbol{\mathrm{L}}` is the Cholesky factor of the regularized
+    covariance of the features, instead of :math:`\boldsymbol{\mathrm{W}}`. The
+    last-layer features are correlated and have very different scales, and this makes
+    the training converge in fewer epochs and to a lower loss. The elements of
+    :math:`\boldsymbol{\mathrm{V}}` have unit variance at the start of the training, so
+    that it needs a larger ``learning_rate`` than the default, such as ``1e-2``."""
+
     warmup_fraction: float = 0.01
     """Fraction of training steps used for learning rate warmup."""
 

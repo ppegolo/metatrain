@@ -291,8 +291,9 @@ def check_exported_model_predictions(
         )
 
 
+@pytest.mark.parametrize("whitened", [True, False])
 @pytest.mark.parametrize("train_backbone", [True, False])
-def test_llpr_ensemble_training(monkeypatch, tmp_path, train_backbone):
+def test_llpr_ensemble_training(monkeypatch, tmp_path, train_backbone, whitened):
     """
     Tests the functionalities of the LLPRUncertaintyModel from the CLI, with ensemble
     training enabled.
@@ -316,7 +317,9 @@ def test_llpr_ensemble_training(monkeypatch, tmp_path, train_backbone):
     subprocess.check_call(command)
 
     # 2. Create the LLPR model, using `mtt train`:
+    whitened_option = f"architecture.training.whitened_ensemble_training={whitened}"
     command = ["mtt", "train", options_file_name, "-o", "model-llpr.pt"]
+    command += ["-r", whitened_option]
     subprocess.check_call(command)
 
     # 3. Check that training continuation works:
@@ -328,6 +331,8 @@ def test_llpr_ensemble_training(monkeypatch, tmp_path, train_backbone):
         "model-llpr.pt",
         "--restart",
         "auto",
+        "-r",
+        whitened_option,
     ]
     subprocess.check_call(command)
 
