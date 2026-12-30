@@ -68,7 +68,7 @@ class RadialTables:
     t = r / r_cut on n_r - 1 intervals for each pair of atomic types, the edge
     coordinates being (t, pair index): ``table_1d`` holds their coefficients (c0, c1)
     and ``table_2d`` (c2, c3), possibly in lower precision, both as
-    [P, n_r - 1, 2, C]."""
+    [P, n_r - 1, 2, C]. ``x_max`` is the upper end of ``table_2d`` in x."""
 
     def __init__(
         self,
@@ -76,11 +76,13 @@ class RadialTables:
         table_1d: torch.Tensor,
         one_d: int,
         pair: bool = False,
+        x_max: float = X_MAX,
     ):
         self.table_2d = table_2d
         self.table_1d = table_1d
         self.one_d = one_d
         self.pair = pair
+        self.x_max = x_max
 
     def args(self):
         t2, t1 = self.table_2d, self.table_1d
@@ -96,7 +98,7 @@ class RadialTables:
             t2.shape[1],
             t2.stride(0),
             t2.stride(1),
-            X_MAX,
+            self.x_max,
             *t1_args,
         )
         kwargs = {

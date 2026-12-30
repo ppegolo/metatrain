@@ -157,14 +157,12 @@ class Precomputer(torch.nn.Module):
             + torch.exp(self.lengthscales[neighbor_species])
         )
         # Cap x at 10.0 (the physical basis domain limit) to avoid out-of-range
-        # evaluations; pairs beyond the cap are zeroed out
+        # evaluations; the physical basis of pairs beyond the cap is zeroed out
         capped_x = torch.where(x < 10.0, x, 5.0)
         radial_functions = torch.where(
             x.unsqueeze(1) < 10.0, self.spliner.compute(capped_x), 0.0
         )
-        gaussians = torch.where(
-            x.unsqueeze(1) < 10.0, gaussian_basis(capped_x, self.gaussians), 0.0
-        )
+        gaussians = gaussian_basis(x, self.gaussians)
         cutoff_multiplier = cutoff_func(r, pair_cutoffs, self.cutoff_width)
         if not self.cutoff_after_mlp:
             radial_functions = radial_functions * cutoff_multiplier.unsqueeze(1)

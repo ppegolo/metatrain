@@ -38,7 +38,9 @@ def _radial_function(base_model):
     mlps = radial_mlps(base_model)
 
     def g(x, s):
-        phi = spliner.compute(x)
+        phi = torch.where(
+            (x < X_MAX).unsqueeze(1), spliner.compute(x.clamp(max=X_MAX - 1e-9)), 0.0
+        )
         extra = gaussian_basis(x, gaussians)
         if not after:
             phi = phi * s.unsqueeze(1)
@@ -61,12 +63,25 @@ X_MAX = 10.0
 
 
 def spline_intervals(base_model) -> int:
-    """Number of intervals of the basis spline, uniform on [0, X_MAX]: a table grid
-    uniform in x with a multiple of this number of intervals has the knots of the
-    spline as nodes, so that the tabulated functions are smooth within each cell."""
-    positions = base_model.precomputer.spliner.spline_positions
+    """Number of intervals of the basis spline, uniform on [0, X_MAX], continued up to
+    ``table_x_max``: a table grid uniform in x with a multiple of this number of
+    intervals has the knots of the spline as nodes, so that the tabulated functions
+    are smooth within each cell."""
+    pc = base_model.precomputer
+    positions = pc.spliner.spline_positions
     assert abs(float(positions[-1]) - X_MAX) < 1e-9 and float(positions[0]) == 0.0
-    return len(positions) - 1
+    n = len(positions) - 1
+    if not pc.gaussians:
+        return n
+    # the Gaussians do not vanish at X_MAX: cover the largest x within the cutoff
+    x = pc.r_cut / (0.1 + 2.0 * torch.exp(pc.lengthscales).min().item())
+    return max(n, math.ceil(x * n / X_MAX))
+
+
+def table_x_max(base_model) -> float:
+    """Upper end of the radial tables in x, at the last of ``spline_intervals``."""
+    n = len(base_model.precomputer.spliner.spline_positions) - 1
+    return X_MAX * spline_intervals(base_model) / n
 
 
 @torch.no_grad()
@@ -78,9 +93,9 @@ def build_radial_table(base_model, n_u: int, n_s: int):
     base_model = copy.deepcopy(base_model).to(torch.float64)
     device = base_model.precomputer.lengthscales.device
     g = _radial_function(base_model)
-    # the basis spline is defined on [0, X_MAX), where it decays to zero
-    xs = torch.linspace(0.0, X_MAX, n_u, dtype=torch.float64, device=device)
-    xs = xs.clamp(max=X_MAX - 1e-9)
+    xs = torch.linspace(
+        0.0, table_x_max(base_model), n_u, dtype=torch.float64, device=device
+    )
     ss = torch.linspace(0.0, 1.0, n_s, dtype=torch.float64, device=device)
 
     def g_dx(x, s):
@@ -170,6 +185,7 @@ def build_pair_radial_table(
     pc = base_model.precomputer
     device = pc.lengthscales.device
     g = _radial_function(base_model)
+    x_max = table_x_max(base_model)
     r = torch.linspace(0.0, r_cut, n_r, dtype=torch.float64, device=device)
     c01, c23 = [], []
     for a in atomic_types:
@@ -178,8 +194,8 @@ def build_pair_radial_table(
 
             def h(r, scale=scale):
                 x = r / scale
-                value = g(x.clamp(max=X_MAX - 1e-9), _cutoff(r, r_cut, pc.cutoff_width))
-                return torch.where((x < X_MAX).unsqueeze(1), value, 0.0)
+                value = g(x, _cutoff(r, r_cut, pc.cutoff_width))
+                return torch.where((x < x_max).unsqueeze(1), value, 0.0)
 
             f, f_t = jvp(h, (r,), (torch.full_like(r, r_cut),))
             t01, t23 = cubic_coefficients(torch.stack([f, f_t], dim=1))
@@ -250,10 +266,10 @@ def _hermite(t):
     )
 
 
-def evaluate_radial_table_reference(table, x, s):
+def evaluate_radial_table_reference(table, x, s, x_max: float = X_MAX):
     """Pure PyTorch bicubic Hermite evaluation (memory hungry, for testing)."""
     n_x, n_s = table.shape[0], table.shape[1]
-    hx = X_MAX / (n_x - 1)
+    hx = x_max / (n_x - 1)
     hs = 1.0 / (n_s - 1)
     u_grid = x / hx
     ix = torch.clamp(u_grid.floor().long(), 0, n_x - 2)
@@ -272,7 +288,7 @@ def evaluate_radial_table_reference(table, x, s):
             out = out + wx[a][1] * ws[b][0] * node[:, 1]
             out = out + wx[a][0] * ws[b][1] * node[:, 2]
             out = out + wx[a][1] * ws[b][1] * node[:, 3]
-    return torch.where((x < X_MAX).unsqueeze(1), out, 0.0)
+    return torch.where((x < x_max).unsqueeze(1), out, 0.0)
 
 
 @triton.jit

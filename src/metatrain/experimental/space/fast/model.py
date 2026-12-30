@@ -39,6 +39,7 @@ from .radial import (
     factor_density_tables,
     radial_mlps,
     spline_intervals,
+    table_x_max,
     z_ranges,
 )
 
@@ -383,6 +384,7 @@ class FastSPACE(torch.nn.Module):
                 ),
                 _channel_major(t1),
                 one_d_mask,
+                x_max=table_x_max(bm),
             )
             for t2, t1 in zip(layers_2d, layers_1d, strict=True)
         ]

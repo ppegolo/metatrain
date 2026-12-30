@@ -29,7 +29,7 @@ from ..modules.adaptive_cutoff import get_adaptive_cutoffs
 from ..modules.precomputations import gaussian_basis
 from ..modules.tensor_product import couple_features_all, uncouple_features_all
 from .model import _cutoff
-from .radial import X_MAX, spline_intervals, z_ranges
+from .radial import X_MAX, spline_intervals, table_x_max, z_ranges
 
 
 class EdgeGraph(NamedTuple):
@@ -625,6 +625,7 @@ class TrainingModel(torch.nn.Module):
         self.module = module
         self.n_z = n_z
         self.n_x = nodes_per_knot * spline_intervals(module) + 1
+        self.x_max = table_x_max(module)
         self.z_ranges = z_ranges(module)
         self.grids: Dict[torch.device, List[Tuple[torch.Tensor, torch.Tensor]]] = {}
         self.cuda_graphs = cuda_graphs
@@ -720,8 +721,8 @@ class TrainingModel(torch.nn.Module):
                     + torch.exp(pc.lengthscales[species[neighbors]])
                 )
                 s = _cutoff(r, pc.r_cut * torch.ones_like(r), pc.cutoff_width)
-                bulk = torch.nonzero((s == 1.0) & (x < X_MAX)).squeeze(1)
-                shell = torch.nonzero((s != 1.0) | (x >= X_MAX)).squeeze(1)
+                bulk = torch.nonzero((s == 1.0) & (x < self.x_max)).squeeze(1)
+                shell = torch.nonzero((s != 1.0) | (x >= self.x_max)).squeeze(1)
         n_atoms, n_edges, n_structures = len(positions), len(centers), len(cells)
         sizes = (
             n_atoms + 2,
@@ -896,9 +897,7 @@ class TrainingModel(torch.nn.Module):
         capped = torch.where(inside, x, 5.0)
         phi = pc.spliner.compute(capped)
         phi = torch.where(inside.unsqueeze(1), phi, 0.0)
-        gaussians = torch.where(
-            inside.unsqueeze(1), gaussian_basis(capped, pc.gaussians), 0.0
-        )
+        gaussians = gaussian_basis(x, pc.gaussians)
         s = _cutoff(r, pair_cutoffs, pc.cutoff_width)
         if not pc.cutoff_after_mlp:
             phi = phi * s.unsqueeze(1)
@@ -921,17 +920,21 @@ class TrainingModel(torch.nn.Module):
         if device not in self.grids:
             pc = self.module.precomputer
             spliner = copy.deepcopy(pc.spliner).to(device=device, dtype=torch.float64)
-            x = torch.linspace(0.0, X_MAX, self.n_x, dtype=torch.float64, device=device)
-            x = x.clamp(max=X_MAX - 1e-9)
+            x = torch.linspace(
+                0.0, self.x_max, self.n_x, dtype=torch.float64, device=device
+            )
 
             def inputs(x):
-                return torch.cat(
-                    [spliner.compute(x), gaussian_basis(x, pc.gaussians)], 1
+                phi = torch.where(
+                    (x < X_MAX).unsqueeze(1),
+                    spliner.compute(x.clamp(max=X_MAX - 1e-9)),
+                    0.0,
                 )
+                return torch.cat([phi, gaussian_basis(x, pc.gaussians)], 1)
 
             with torch.no_grad():
                 phi, dphi = jvp(inputs, (x,), (torch.ones_like(x),))
-            dphi = dphi * (X_MAX / (self.n_x - 1))
+            dphi = dphi * (self.x_max / (self.n_x - 1))
             t = torch.linspace(0.0, 1.0, self.n_z, dtype=torch.float64, device=device)
             grids = []
             columns = 0
@@ -977,9 +980,9 @@ class TrainingModel(torch.nn.Module):
         E = len(x)
         radial: List[List[torch.Tensor]] = [[] for _ in mlps]
         if bm.precomputer.cutoff_after_mlp:
-            # s MLP_l(phi_l(x)), zero for x >= X_MAX, from tables in x
-            q = x * ((self.n_x - 1) / X_MAX)
-            factors = [torch.where(x < X_MAX, s_k, 0.0).unsqueeze(1) for s_k in s]
+            # s MLP_l(phi_l(x)), zero for x >= self.x_max, from tables in x
+            q = x * ((self.n_x - 1) / self.x_max)
+            factors = [torch.where(x < self.x_max, s_k, 0.0).unsqueeze(1) for s_k in s]
             for l, (u, du) in enumerate(self._grids(x.device)):  # noqa: E741
                 table = _radial_table(
                     [mlp.radial_mlps[str(l)] for mlp in mlps], u, du
@@ -991,8 +994,8 @@ class TrainingModel(torch.nn.Module):
             return radial
         s = s[0]
         if partition is None:
-            bulk = torch.nonzero((s == 1.0) & (x < X_MAX)).squeeze(1)
-            shell = torch.nonzero((s != 1.0) | (x >= X_MAX)).squeeze(1)
+            bulk = torch.nonzero((s == 1.0) & (x < self.x_max)).squeeze(1)
+            shell = torch.nonzero((s != 1.0) | (x >= self.x_max)).squeeze(1)
         else:
             bulk, shell = partition
         bulk_rows, shell_rows = segments(bulk, E), segments(shell, E)
@@ -1007,7 +1010,7 @@ class TrainingModel(torch.nn.Module):
                 lo, hi = self.z_ranges[l]
                 q = (radial_basis[l][:, 0] - lo) * ((self.n_z - 1) / (hi - lo))
             else:
-                q = Gather.apply(x, bulk_rows) * ((self.n_x - 1) / X_MAX)
+                q = Gather.apply(x, bulk_rows) * ((self.n_x - 1) / self.x_max)
             width = table.shape[-1] // len(mlps)
             for k, mlp in enumerate(mlps):
                 from_table = _evaluate_table(

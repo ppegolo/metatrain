@@ -1,9 +1,14 @@
+import math
+
+import ase
 import pytest
 import torch
 
 from metatrain.experimental.space.fast.model import make_fast
+from metatrain.experimental.space.fast.train import TrainingModel
 
 from .fast_utils import build_model, energy_forces, make_system, water_box
+from .test_fast_train import OUTPUTS
 
 
 HYPERS = {
@@ -218,6 +223,51 @@ def test_fast_gaussians_gated_ff(adaptive, cuda_graphs, max_eigenvalue):
     make_fast(model, compile=cuda_graphs, cuda_graphs=cuda_graphs).cuda()
     e, f = energy_forces(model, systems)
     assert ((e - e_ref).abs() / e_ref.abs()).max() < 1e-6
+    assert (f - f_ref).abs().max() / f_ref.abs().max() < 1e-4
+
+
+def gaussians_model(cutoff_after_mlp):
+    """A model with length scales so short that x = 10, where the physical basis ends
+    and the Gaussians do not, is within the cutoff, at 3.4 A."""
+    model = build_model(
+        torch.float64,
+        seed=3,
+        num_neighbors_adaptive=None,
+        cutoff=4.0,
+        num_element_channels=16,
+        radial_basis={"gaussians": 8, "cutoff_after_mlp": cutoff_after_mlp},
+    )
+    precomputer = model.gradient_model.module.precomputer
+    precomputer.lengthscales.data.fill_(math.log(0.12))
+    return model.cuda().eval()
+
+
+@pytest.mark.parametrize("cutoff_after_mlp", [False, True])
+def test_gaussians_continuous_at_basis_end(cutoff_after_mlp):
+    model = gaussians_model(cutoff_after_mlp)
+    energies = []
+    for r in (3.4 - 1e-7, 3.4 + 1e-7):
+        dimer = ase.Atoms("OH", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, r]])
+        system = make_system(dimer, model, torch.float64, "cuda")
+        energies.append(energy_forces(model, [system])[0])
+    torch.testing.assert_close(energies[0], energies[1], rtol=1e-6, atol=0.0)
+
+
+@pytest.mark.parametrize("cutoff_after_mlp", [False, True])
+@pytest.mark.parametrize("path", ["pair_tables", "shared_tables", "training"])
+def test_fast_gaussians_beyond_basis_end(path, cutoff_after_mlp):
+    model = gaussians_model(cutoff_after_mlp)
+    systems = [make_system(water_box(27, seed=1), model, torch.float64, "cuda")]
+    e_ref, f_ref = energy_forces(model, systems)
+    if path == "training":
+        model.module = TrainingModel(model.gradient_model.module)
+        block = model(systems, OUTPUTS)["energy"].block()
+        e = block.values[0, 0]
+        f = -block.gradient("positions").values.squeeze(-1)
+    else:
+        make_fast(model, max_pair_table_gb=2.0 * (path == "pair_tables")).cuda()
+        e, f = energy_forces(model, systems)
+    assert (e - e_ref).abs() / e_ref.abs() < 1e-6
     assert (f - f_ref).abs().max() / f_ref.abs().max() < 1e-4
 
 
