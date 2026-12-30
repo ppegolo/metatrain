@@ -179,8 +179,12 @@ class SPACECalculator(Calculator):
             run()
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
+        # cuBLAS keeps its workspaces between calls: the graph needs its own, and must
+        # not leave them to the next one
+        torch._C._cuda_clearCublasWorkspaces()
         with torch.cuda.graph(graph):
             out, energies = run()
+        torch._C._cuda_clearCublasWorkspaces()
         return graph, static_positions, cell, pairs, out, energies
 
     def _batch_of(self, samples, types, cell) -> Dict[str, torch.Tensor]:

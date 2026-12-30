@@ -1,3 +1,5 @@
+import gc
+
 import numpy as np
 import pytest
 import torch
@@ -92,4 +94,29 @@ def test_calculator_scaler_single_atom_of_a_type(tmp_path):
     np.testing.assert_allclose(atoms.get_potential_energy(), energy, rtol=1e-5)
     np.testing.assert_allclose(
         atoms.get_forces(), forces, atol=1e-4 * np.abs(forces).max(), rtol=0
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_calculator_after_freeing_another(tmp_path):
+    model = build_model(
+        torch.float64, seed=3, num_neighbors_adaptive=None, cutoff=4.0
+    ).eval()
+    wrapper = MetatrainModel(
+        core=model, additive_models=[], scaler=None, dataset_info=model.dataset_info
+    )
+    path = tmp_path / "model.ckpt"
+    torch.save(wrapper.get_checkpoint(), path)
+    options = {"compile": False, "reduced_precision": False}
+    first, second = water_box(2, seed=1), water_box(8, seed=1)
+    for atoms in (first, second):
+        atoms.calc = SPACECalculator(str(path), skin=0.5, make_fast_options=options)
+        atoms.get_forces()
+    first.calc = None
+    gc.collect()
+    torch.cuda.empty_cache()
+    second.positions += 1e-3
+    _, forces, _ = reference(model, second)
+    np.testing.assert_allclose(
+        second.get_forces(), forces, atol=1e-4 * np.abs(forces).max(), rtol=0
     )
