@@ -35,13 +35,33 @@ def reference(model, atoms):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 @pytest.mark.parametrize("cuda_graphs", [False, True])
-def test_calculator_energy_forces_stress(tmp_path, cuda_graphs):
+@pytest.mark.parametrize(
+    "options, energy_tolerance",
+    [
+        ({}, 1e-6),
+        (
+            {
+                "edge_gates": 16,
+                "edge_cutoff": 2.5,
+                "radial_basis": {"cutoff_after_mlp": True},
+            },
+            5e-6,
+        ),
+    ],
+)
+def test_calculator_energy_forces_stress(
+    tmp_path, cuda_graphs, options, energy_tolerance
+):
     # the second step strains the cell, as in NPT, which rebuilds the neighbor list with
     # pairs of the same size bucket, and the third one moves the atoms by more than
     # half the skin
     model = build_model(
-        torch.float64, seed=3, num_neighbors_adaptive=None, cutoff=4.0
+        torch.float64, seed=3, num_neighbors_adaptive=None, cutoff=4.0, **options
     ).eval()
+    generator = torch.Generator().manual_seed(4)
+    for name, p in model.named_parameters():
+        if "edge_gates.linear_out" in name:
+            p.data = 0.1 * torch.randn(p.shape, dtype=p.dtype, generator=generator)
     wrapper = MetatrainModel(
         core=model, additive_models=[], scaler=None, dataset_info=model.dataset_info
     )
@@ -66,7 +86,9 @@ def test_calculator_energy_forces_stress(tmp_path, cuda_graphs):
             )
         atoms.calc = calculator
         energy, forces, stress = reference(model, atoms)
-        np.testing.assert_allclose(atoms.get_potential_energy(), energy, rtol=1e-6)
+        np.testing.assert_allclose(
+            atoms.get_potential_energy(), energy, rtol=energy_tolerance
+        )
         np.testing.assert_allclose(
             atoms.get_forces(), forces, atol=1e-4 * np.abs(forces).max(), rtol=0
         )

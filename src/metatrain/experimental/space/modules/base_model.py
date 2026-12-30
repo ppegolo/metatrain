@@ -77,6 +77,7 @@ class BaseModel(torch.nn.Module):
             cutoff_after_mlp=hypers["radial_basis"]["cutoff_after_mlp"],
             message_cutoff=hypers["message_cutoff"],
             gaussians=hypers["radial_basis"]["gaussians"],
+            edge_cutoff=hypers["edge_cutoff"],
         )
 
         # representation sizes
@@ -160,6 +161,16 @@ class BaseModel(torch.nn.Module):
         dimensions = dimensions[::-1]
 
         # Subsequent GNN layers
+        if self.inversion_equivariant and hypers["edge_gates"] > 0:
+            raise ValueError(
+                "edge_gates and inversion_equivariant cannot be used together"
+            )
+        channels_per_edge_gate = hypers.get("channels_per_edge_gate", 1)
+        if any(k % channels_per_edge_gate for k in self.k_max_l):
+            raise ValueError(
+                f"channels_per_edge_gate ({channels_per_edge_gate}) must divide the "
+                f"number of channels of every angular order, got {self.k_max_l}"
+            )
         equivariant_message_passers: List[EquivariantMessagePasser] = []
         generalized_cg_iterators: List[CGIterator] = []
         for _ in range(self.num_gnn_layers - 1):
@@ -169,6 +180,9 @@ class BaseModel(torch.nn.Module):
                 hypers["message_scaling"],
                 radial_mlp_depth=hypers["radial_basis"]["mlp_depth"],
                 mlp_expansion_ratio=hypers["radial_basis"]["mlp_expansion_ratio"],
+                edge_gates=hypers["edge_gates"],
+                symmetric_edge_gates=hypers.get("symmetric_edge_gates", False),
+                channels_per_edge_gate=channels_per_edge_gate,
             )
             equivariant_message_passers.append(equivariant_message_passer)
             generalized_cg_iterator = CGIterator(
@@ -242,6 +256,7 @@ class BaseModel(torch.nn.Module):
             radial_basis,
             cutoff_multiplier,
             message_cutoff_multiplier,
+            edge_cutoff,
         ) = self.precomputer(
             positions=batch["positions"],
             cells=batch["cells"],
@@ -315,6 +330,7 @@ class BaseModel(torch.nn.Module):
                 features,
                 self.U_dict,
                 message_cutoff,
+                edge_cutoff,
             )
             features = generalized_cg_iterator(features, self.U_dict)
             features = gated_ff(features, self.U_dict)

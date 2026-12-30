@@ -10,7 +10,7 @@ Edges are sorted by center, so that ``segments[n]:segments[n + 1]`` are the edge
 atom ``n`` and each output row is written by exactly one program, without atomics.
 """
 
-from typing import List, Optional
+from typing import Any, List, Optional
 
 import torch
 import triton
@@ -32,12 +32,14 @@ class EdgeIndex:
         self.neighbors = neighbors.to(torch.int32).contiguous()
         self.n_atoms = n_atoms
         self.segments = _segments(centers, n_atoms)
+        self.gates: Any = None
 
     @classmethod
     def from_segments(cls, centers, neighbors, segments, n_atoms: int) -> "EdgeIndex":
         index = cls.__new__(cls)
         index.centers, index.neighbors = centers, neighbors
         index.segments, index.n_atoms = segments, n_atoms
+        index.gates = None
         return index
 
 
@@ -336,6 +338,37 @@ def _add_matrix_product(acc, A, F, D: tl.constexpr):
 
 
 @triton.jit
+def _gate_factor(
+    factors_ptr,
+    NF,
+    gate,
+    col,
+    c_mask,
+    dtype: tl.constexpr,
+    PER_PAIR: tl.constexpr,
+    SHARE: tl.constexpr,
+):
+    if PER_PAIR:
+        row = gate >> 1
+    else:
+        row = gate
+    return tl.load(
+        factors_ptr + row.to(tl.int64) * NF + col // SHARE,
+        mask=c_mask & (gate >= 0),
+        other=1.0,
+    ).to(dtype)
+
+
+@triton.jit
+def _sum_shared(x, c_mask, BLOCK_C: tl.constexpr, SHARE: tl.constexpr):
+    if SHARE == 1:
+        return x
+    else:
+        x = tl.where(c_mask, x, 0.0)
+        return tl.sum(tl.reshape(x, (BLOCK_C // SHARE, SHARE)), axis=1)
+
+
+@triton.jit
 def _tp_segment_kernel(
     sh_ptr,
     NSH,
@@ -360,6 +393,9 @@ def _tp_segment_kernel(
     F_ptr,
     neighbors_ptr,
     segments_ptr,
+    gates_ptr,
+    factors_ptr,
+    NF,
     out_ptr,
     K,
     scale,
@@ -373,12 +409,17 @@ def _tp_segment_kernel(
     D: tl.constexpr,
     U_MASK: tl.constexpr,
     B_MASK: tl.constexpr,
+    GATED: tl.constexpr,
+    PER_PAIR: tl.constexpr,
+    SHARE: tl.constexpr,
     BLOCK_C: tl.constexpr,
     SPLIT: tl.constexpr,
 ):
     """out[n, i, k, c] = scale * sum_{e in segment n} sum_j A[e, i, j, c]
     F[neighbor[e], j, k, c], with
-    A[e, i, j, c] = sum_l R_l[e, r_off_l + c] B[e, l, i, j]."""
+    A[e, i, j, c] = sum_l R_l[e, r_off_l + c] B[e, l, i, j]; with GATED, R_l[e] is
+    multiplied by the factors [gates[e], (r_off_l + c) // SHARE], where the gate is not
+    -1; with PER_PAIR, those of the row gates[e] // 2 (see ``GateIndex``)."""
     n = tl.program_id(0)
     c = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
     c_mask = c < K
@@ -420,6 +461,17 @@ def _tp_segment_kernel(
                 PAIR,
                 False,
             )
+            if GATED:
+                R_l = R_l * _gate_factor(
+                    factors_ptr,
+                    NF,
+                    tl.load(gates_ptr + e),
+                    _r_offset(l, r_off0, r_off1, r_off2, r_off3, r_off4) + c,
+                    c_mask,
+                    R_l.dtype,
+                    PER_PAIR,
+                    SHARE,
+                )
             R = R + (R_l,)
         A = _radial_matrix(B, R, L, D, B_MASK)
         acc = _add_matrix_product(acc, A, F, D)
@@ -454,6 +506,10 @@ def _tp_segment_backward_kernel(
     H_ptr,
     neighbors_ptr,
     segments_ptr,
+    gates_ptr,
+    factors_ptr,
+    grad_factors_ptr,
+    NF,
     grad_h_ptr,
     grad_coords_ptr,
     grad_sh_ptr,
@@ -469,6 +525,9 @@ def _tp_segment_backward_kernel(
     D: tl.constexpr,
     U_MASK: tl.constexpr,
     BT_MASK: tl.constexpr,
+    GATED: tl.constexpr,
+    PER_PAIR: tl.constexpr,
+    SHARE: tl.constexpr,
     BLOCK_C: tl.constexpr,
     SPLIT: tl.constexpr,
 ):
@@ -482,6 +541,10 @@ def _tp_segment_backward_kernel(
       same functions of the positions (up to s_l): B[e', l] gets
       scale * s_l * sum_c R_l dM, passed on to the spherical harmonics through U, and
       the coordinates get scale * sum_c (sum_ab s_l B[e', l, a, b] dM[a, b]) dR_l.
+
+    With GATED, ``gates`` are those of the reverse edges, whose factors get
+    scale * grad R_l R_l, with R_l the radial functions before the factors, summed over
+    the SHARE channels of each factor, in the row ``gates[e]`` also with PER_PAIR.
 
     BLOCK_C covers all K channels, so that each edge is handled by one program."""
     n = tl.program_id(0)
@@ -544,6 +607,19 @@ def _tp_segment_backward_kernel(
                 PAIR,
                 True,
             )
+            R_table = R_l
+            if GATED:
+                factor = _gate_factor(
+                    factors_ptr,
+                    NF,
+                    tl.load(gates_ptr + e),
+                    _r_offset(l, r_off0, r_off1, r_off2, r_off3, r_off4) + c,
+                    c_mask,
+                    R_l.dtype,
+                    PER_PAIR,
+                    SHARE,
+                )
+                R_l, d1, d2 = R_l * factor, d1 * factor, d2 * factor
             R = R + (R_l,)
             # V[m] = sum_ab U[ab, l^2 + m] dM[ab]: grad Y[l^2 + m] = s_l sum_c R_l V[m],
             # and the gradient of R_l is s_l sum_m Y[l^2 + m] V[m]
@@ -561,6 +637,16 @@ def _tp_segment_backward_kernel(
                     grad_R += Y[l * l + m] * V
                 y_ptr = grad_sh_ptr + e * NSH + l * l + m
                 tl.store(y_ptr, tl.load(y_ptr) + g)
+            if GATED:
+                gate = tl.load(gates_ptr + e)
+                tl.store(
+                    grad_factors_ptr
+                    + gate.to(tl.int64) * NF
+                    + _r_offset(l, r_off0, r_off1, r_off2, r_off3, r_off4) // SHARE
+                    + tl.arange(0, BLOCK_C // SHARE),
+                    _sum_shared(grad_R * R_table, c_mask, BLOCK_C, SHARE) * scale,
+                    mask=(tl.arange(0, BLOCK_C // SHARE) * SHARE < K) & (gate >= 0),
+                )
             if (ONE_D >> l) & 1:
                 t_ptr = grad_coords_ptr + e * NC + 2 + l
                 tl.store(t_ptr, tl.load(t_ptr) + tl.sum(grad_R * d1) * scale)
@@ -595,13 +681,24 @@ def _split(index: EdgeIndex) -> int:
     return max(1, min(4, -(-16 * sms // index.n_atoms)))
 
 
+def _gate_kwargs(index: EdgeIndex) -> dict:
+    gates = index.gates
+    return {
+        "GATED": gates is not None,
+        "PER_PAIR": gates is not None and gates.per_pair,
+        "SHARE": 1 if gates is None else gates.share,
+    }
+
+
 class EquivariantMessage(torch.autograd.Function):
     """Pooled messages of one equivariant layer, for all feature groups at once.
 
     Inputs: the layer's radial tables, the edge coordinates ``coords`` [E, NC], the
     spherical harmonics ``sh`` [E, NSH], the matrix ``U`` [d*d, d*d] of each group,
     which maps them to its angular factors, and the (already linearly transformed)
-    node features ``h[g]`` [N, d, d, K].
+    node features ``h[g]`` [N, d, d, K]. With ``index.gates``, these are followed by
+    the ``factors`` of the gates on the radial functions, with the columns of the
+    tables, and the tensor that receives their gradient (see ``GateFactors``).
     Output: ``pooled[g]`` [N, d, d, K].
     """
 
@@ -619,6 +716,10 @@ class EquivariantMessage(torch.autograd.Function):
     ):
         coords, sh = coords.contiguous(), sh.contiguous()
         r_args, r_kwargs = radial.args()
+        gated = index.gates is not None
+        *h, factors, _ = h if gated else (*h, coords, None)
+        gates = index.gates.of_edge if gated else index.neighbors
+        gate_kwargs = _gate_kwargs(index)
         outputs = []
         for group, U, h_g in zip(groups, Us, h, strict=True):
             d, K = group.d, group.K
@@ -641,6 +742,9 @@ class EquivariantMessage(torch.autograd.Function):
                 h_g.contiguous(),
                 index.neighbors,
                 index.segments,
+                gates,
+                factors,
+                factors.shape[1],
                 out,
                 K,
                 scale / d**0.5,
@@ -649,6 +753,7 @@ class EquivariantMessage(torch.autograd.Function):
                 D=d,
                 U_MASK=group.u_mask,
                 B_MASK=group.b_mask,
+                **gate_kwargs,
                 BLOCK_C=block_c,
                 SPLIT=split,
                 num_warps=1,
@@ -656,13 +761,21 @@ class EquivariantMessage(torch.autograd.Function):
             outputs.append(out)
         ctx.groups, ctx.index, ctx.scale = groups, index, scale
         ctx.radial, ctx.Us = radial, Us
-        ctx.save_for_backward(coords, sh, *h)
+        ctx.save_for_backward(coords, sh, factors, *h)
         return tuple(outputs)
 
     @staticmethod
     def backward(ctx, *grad_outputs):
-        coords, sh, *h = ctx.saved_tensors
+        coords, sh, factors, *h = ctx.saved_tensors
         groups, index = ctx.groups, ctx.index
+        gated = index.gates is not None
+        gates = index.gates.of_reverse_edge if gated else index.neighbors
+        gate_kwargs = _gate_kwargs(index)
+        grad_factors = (
+            coords.new_empty(index.gates.gradient_rows, factors.shape[1])
+            if gated
+            else factors
+        )
         r_args, r_kwargs = ctx.radial.args()
         grad_coords = torch.zeros_like(coords)
         grad_sh = torch.zeros_like(sh)
@@ -686,6 +799,10 @@ class EquivariantMessage(torch.autograd.Function):
                 h_g.contiguous(),
                 index.neighbors,
                 index.segments,
+                gates,
+                factors,
+                grad_factors,
+                factors.shape[1],
                 grad_h_g,
                 grad_coords,
                 grad_sh,
@@ -696,11 +813,14 @@ class EquivariantMessage(torch.autograd.Function):
                 D=d,
                 U_MASK=group.u_mask,
                 BT_MASK=group.bt_mask,
+                **gate_kwargs,
                 BLOCK_C=_next_pow2(K),
                 SPLIT=split,
                 num_warps=1,
             )
             grad_h.append(grad_h_g)
+        if gated:
+            grad_h += [None, grad_factors]
         return (None, None, None, None, None, grad_coords, grad_sh, *grad_h)
 
 

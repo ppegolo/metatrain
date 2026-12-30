@@ -67,6 +67,7 @@ class SPACECalculator(Calculator):
         self.cuda_graphs = options.pop("cuda_graphs")
         make_fast(self.model.core, **options).to(self.device)
         self.fast = self.model.core.module
+        self.fast.skin = skin
         self.nl = vesin.metatomic.NeighborList(
             NeighborListOptions(
                 cutoff=self.options.cutoff + skin,
@@ -124,7 +125,7 @@ class SPACECalculator(Calculator):
     def _load_graph(self, positions):
         """Give the pairs of the batch to the graph of their size bucket, captured
         here if it is new."""
-        key, pairs = self.fast.padded_pairs(self._batch)
+        key, pairs = self.fast.padded_pairs({**self._batch, "positions": positions})
         if key not in self._graphs:
             # at most four graphs, each with the memory of a whole step, are kept; they
             # are freed all together, since replaying a graph after freeing another one
@@ -132,7 +133,9 @@ class SPACECalculator(Calculator):
             if len(self._graphs) == 4:
                 self._graph = None
                 self._graphs = {}
-            self._graphs[key] = self._capture(positions, [p.clone() for p in pairs])
+            self._graphs[key] = self._capture(
+                positions, [p.clone() for p in pairs], key[-1]
+            )
         else:
             _, _, cell, static, _, _ = self._graphs[key]
             with torch.no_grad():
@@ -142,8 +145,8 @@ class SPACECalculator(Calculator):
         self.fast.pairs_cache = None
         self._graph = self._graphs[key]
 
-    def _capture(self, positions, pairs):
-        centers, neighbors, shifts, structures = pairs
+    def _capture(self, positions, pairs, gate_capacity: int):
+        centers, neighbors, shifts, structures, *reverse = pairs
         static_positions = positions.clone().requires_grad_(True)
         cell = self._cell.clone().requires_grad_(True)
         conditioning: Optional[torch.Tensor] = None
@@ -164,6 +167,7 @@ class SPACECalculator(Calculator):
                 structures,
                 self._types,
                 conditioning,
+                *(reverse and (*reverse, gate_capacity)),
             )["energy"][0].reshape(len(self._types))
             energies = self._atom_scale * raw + self._atom_shift
             gradient, cell_gradient = torch.autograd.grad(

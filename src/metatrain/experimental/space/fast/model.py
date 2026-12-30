@@ -8,9 +8,11 @@ from ..modules.adaptive_cutoff import (
     get_gaussian_cutoff_weights,
 )
 from ..modules.cg_iterator import GatedFeedForward
+from ..modules.message_passing import EdgeGates
 from ..modules.tensor_product import (
     split_up_features,
 )
+from .edge_gates import GateFactors, GateIndex, GateWeights
 from .edges import EdgeFeatures, NeighborCounts, PairGeometry, spherical_harmonics_scale
 from .feed_forward import FeedForward, FeedForwardWeights
 from .message import (
@@ -70,7 +72,7 @@ class FastSPACE(torch.nn.Module):
         self.base = base_model
         self.reduced_precision = reduced_precision
         self.cuda_graphs = cuda_graphs
-        self.graphs: Dict[Tuple[int, int, int], Tuple[Any, List[Tuple[str, int]]]] = {}
+        self.graphs: Dict[Tuple[int, ...], Tuple[Any, List[Tuple[str, int]]]] = {}
         self.pair_geometry = _pair_geometry
         self.edge_features = _edge_features
         if compile:
@@ -102,6 +104,28 @@ class FastSPACE(torch.nn.Module):
             base_model.precomputer.num_neighbors_adaptive is None
             and base_model.system_conditioning is None
         )
+        # the edge gates of each equivariant message-passing layer, if any, and the skin
+        # of the pairs given, which bounds their number
+        self.gate_weights = [
+            GateWeights(mp.edge_gates, mp.k_max_l, dtype)
+            for mp in base_model.equivariant_message_passers
+            if isinstance(mp.edge_gates, EdgeGates)
+        ]
+        self.gated = len(self.gate_weights) > 0
+        if self.gated and not self.pair:
+            raise NotImplementedError(
+                "edge_gates need a fixed cutoff and no system conditioning in the fast "
+                "model"
+            )
+        self.gate_options = {
+            "per_pair": self.gated and self.gate_weights[0].per_pair,
+            "share": self.gate_weights[0].share if self.gated else 1,
+        }
+        self.gate_cutoff = min(
+            base_model.precomputer.edge_r_cut, base_model.precomputer.message_r_cut
+        )
+        self.skin: Optional[float] = None
+        self.gate_capacity_cache: Optional[tuple] = None
         self.pair_types: List[int] = [] if atomic_types is None else list(atomic_types)
         self.type_index = base_model.species_to_species_index
         self.radial_tables: List[RadialTables] = []
@@ -258,6 +282,20 @@ class FastSPACE(torch.nn.Module):
                 )
             ]
         layers = tables[pc.r_cut][:1] + tables[pc.message_r_cut][1:]
+        if self.gated:
+            t = torch.linspace(0.0, 1.0, self.n_r, dtype=torch.float64, device=device)
+            s = torch.stack(
+                torch.func.jvp(
+                    lambda t: _cutoff(
+                        t * pc.message_r_cut, self.gate_cutoff, pc.cutoff_width
+                    ),
+                    (t,),
+                    (torch.ones_like(t),),
+                ),
+                dim=1,
+            ).unsqueeze(2)
+            for weights, (c01, c23) in zip(self.gate_weights, layers[1:], strict=True):
+                weights.build_table(c01, c23, s, dtype)
         # the weights of the neighbors in the densities of the invariant layer only
         # depend on their type: the densities are computed in low-rank form
         mp = bm.invariant_message_passer
@@ -363,7 +401,8 @@ class FastSPACE(torch.nn.Module):
             )
         self.pair_types += missing
         self.graphs.clear()
-        if self._pair_table_bytes(len(self.pair_types)) > self.max_pair_table_bytes:
+        table_bytes = self._pair_table_bytes(len(self.pair_types))
+        if table_bytes > self.max_pair_table_bytes and not self.gated:
             self._build_shared_tables()
         else:
             self._build_pair_tables()
@@ -397,7 +436,7 @@ class FastSPACE(torch.nn.Module):
         for tables in self.radial_tables:
             tables.table_2d = fn(tables.table_2d)
             tables.table_1d = fn(tables.table_1d)
-        for weights in self.ff_weights or []:
+        for weights in [*(self.ff_weights or []), *self.gate_weights]:
             weights.apply(fn)
         return super()._apply(fn, recurse)
 
@@ -441,6 +480,16 @@ class FastSPACE(torch.nn.Module):
                 r_cut,
             )
             index = EdgeIndex(edge_centers, edge_neighbors, len(batch["positions"]))
+            if self.gated and r_cut == pc.message_r_cut:
+                index.gates = GateIndex(
+                    index,
+                    r,
+                    self.gate_cutoff,
+                    keep,
+                    batch["reverse_pairs"],
+                    len(keep),
+                    **self.gate_options,
+                )
             edges.append((index, sh * self.base.initial_scaling, coords))
         return edges
 
@@ -466,14 +515,16 @@ class FastSPACE(torch.nn.Module):
         if self.cuda_graphs:
             return self._graphed_outputs(batch, conditioning)
         batch = dict(batch)
-        batch.update(zip(_PAIRS, self._sorted_pairs(batch), strict=True))
+        names = _PAIRS + ["reverse_pairs"] * self.gated
+        batch.update(zip(names, self._sorted_pairs(batch), strict=True))
         return self._outputs(batch["species"], self.precompute(batch), conditioning)
 
     def _sorted_pairs(self, batch: Dict[str, torch.Tensor], pad: int = 0):
         """The pair tensors of the batch (``_PAIRS``) sorted by center, as the kernels
         need them and neighbor lists computed on the GPU (e.g. by vesin) are not,
-        followed by ``pad`` padding pairs with center ``n_atoms``. They are kept for
-        the next calls with the same tensors, which must not change in between."""
+        followed by ``pad`` padding pairs with center ``n_atoms``, and with edge gates
+        the reverse of each pair. They are kept for the next calls with the same
+        tensors, which must not change in between."""
         pairs = tuple(batch[name] for name in _PAIRS)
         cache = self.pairs_cache
         if (
@@ -488,13 +539,34 @@ class FastSPACE(torch.nn.Module):
                 torch.cat([p[order], p.new_full((pad,) + p.shape[1:], fill)])
                 for p, fill in zip(pairs, fills, strict=True)
             )
+            if self.gated:
+                tensors += (_reverse_pairs(*(p[order] for p in pairs[:3]), pad),)
             self.pairs_cache = cache = (pairs, pad, tensors)
         return cache[2]
 
-    def _graph_key(self, batch: Dict[str, torch.Tensor]) -> Tuple[int, int, int]:
-        n_pairs = len(batch["center_indices"])
-        pairs = 64 * math.ceil(2 ** (math.ceil(16 * math.log2(n_pairs + 1)) / 16) / 64)
-        return (len(batch["species"]), pairs, len(batch["cells"]))
+    def _graph_key(self, batch: Dict[str, torch.Tensor]) -> Tuple[int, ...]:
+        pairs = _size_bucket(len(batch["center_indices"]))
+        key = (len(batch["species"]), pairs, len(batch["cells"]))
+        return key + (self._gate_capacity(batch, pairs),) if self.gated else key
+
+    def _gate_capacity(self, batch: Dict[str, torch.Tensor], n_pairs: int) -> int:
+        """A bound on the number of gates until the pairs, computed at the positions of
+        the batch, change: all of them if their skin is not known."""
+        if self.skin is None:
+            return n_pairs
+        centers = batch["center_indices"]
+        cache = self.gate_capacity_cache
+        if cache is None or cache[0] is not centers:
+            shifts = batch["cell_shifts"].to(batch["cells"].dtype).unsqueeze(1)
+            vectors = (
+                batch["positions"][batch["neighbor_indices"]]
+                - batch["positions"][centers]
+                + (shifts @ batch["cells"][batch["structure_pairs"]]).squeeze(1)
+            )
+            r = torch.linalg.vector_norm(vectors.detach(), dim=1)
+            count = int((r < self.gate_cutoff + self.skin + 1e-3).sum())
+            self.gate_capacity_cache = cache = (centers, _size_bucket(count))
+        return cache[1]
 
     def _new_graph(self, batch: Dict[str, torch.Tensor]) -> bool:
         return self._graph_key(batch) not in self.graphs
@@ -507,7 +579,8 @@ class FastSPACE(torch.nn.Module):
         the candidate pairs, sorted with the rejected and padding ones after the
         segments of all atoms, where the kernels never read them."""
         species = batch["species"]
-        key, (centers, neighbors, shifts, structures) = self.padded_pairs(batch)
+        key, pairs = self.padded_pairs(batch)
+        centers, neighbors, shifts, structures, *reverse = pairs
         args = (
             batch["positions"],
             batch["cells"],
@@ -519,10 +592,14 @@ class FastSPACE(torch.nn.Module):
         )
         if conditioning is not None:
             args = args + (conditioning,)
+        if self.gated:
+            args = args + tuple(reverse)
         if key not in self.graphs:
             output_keys: List[Tuple[str, int]] = []
 
             def flat_outputs(*args):
+                if self.gated:
+                    args = args[:-1] + (None, args[-1], key[-1])
                 outputs = self.padded_outputs(*args)
                 output_keys[:] = [(n, l) for n, d in outputs.items() for l in d]  # noqa: E741
                 return tuple(outputs[n][l] for n, l in output_keys)  # noqa: E741
@@ -541,8 +618,9 @@ class FastSPACE(torch.nn.Module):
 
     def padded_pairs(self, batch: Dict[str, torch.Tensor]):
         """The size bucket of the batch (numbers of atoms, of candidate pairs after
-        padding, and of structures), and its pairs sorted by center and padded to it
-        (centers, neighbors, cell shifts, structures), as ``padded_outputs`` takes
+        padding, and of structures, and with edge gates the bound on their number), and
+        its pairs sorted by center and padded to it (centers, neighbors, cell shifts,
+        structures, and with edge gates the reverse pairs), as ``padded_outputs`` takes
         them."""
         key = self._graph_key(batch)
         return key, self._sorted_pairs(batch, key[1] - len(batch["center_indices"]))
@@ -557,17 +635,36 @@ class FastSPACE(torch.nn.Module):
         structures,
         species,
         conditioning: Optional[torch.Tensor] = None,
+        reverse_pairs: Optional[torch.Tensor] = None,
+        gate_capacity: Optional[int] = None,
     ):
         """The outputs of ``forward`` from the pairs of ``padded_pairs``, in operations
         whose shapes only depend on the size bucket and that do not synchronize with
         the device, as CUDA graphs need."""
         edges = self._all_pairs_edges(
-            positions, cells, shifts, centers, neighbors, structures, species
+            positions,
+            cells,
+            shifts,
+            centers,
+            neighbors,
+            structures,
+            species,
+            reverse_pairs,
+            gate_capacity,
         )
         return self._outputs(species, edges, conditioning)
 
     def _all_pairs_edges(
-        self, positions, cells, shifts, centers, neighbors, structures, species
+        self,
+        positions,
+        cells,
+        shifts,
+        centers,
+        neighbors,
+        structures,
+        species,
+        reverse_pairs=None,
+        gate_capacity=None,
     ):
         """Edge index, spherical harmonics and radial coordinates with one edge per
         candidate pair, for each of the cutoffs of the layers; pairs with center
@@ -596,6 +693,16 @@ class FastSPACE(torch.nn.Module):
             order = torch.argsort(rejected, stable=True)
             keys = torch.where(rejected, n_atoms, centers)
             index = EdgeIndex(keys[order], neighbors[order], n_atoms)
+            if self.gated and r_cut == pc.message_r_cut:
+                index.gates = GateIndex(
+                    index,
+                    r,
+                    self.gate_cutoff,
+                    order,
+                    reverse_pairs,
+                    gate_capacity,
+                    **self.gate_options,
+                )
             sh, coords = EdgeFeatures.apply(
                 vectors,
                 cutoffs,
@@ -659,6 +766,8 @@ class FastSPACE(torch.nn.Module):
         Us = [bm.U_dict[g.padded_l].contiguous() for g in self.groups]
         index, sh, coords = edges[-1]
         for layer in range(1, len(self.message_weights) + 1):
+            if self.gated:
+                h = [*h, *self._gate_factors(layer, index.gates, features, coords, sh)]
             pooled = EquivariantMessage.apply(
                 self.groups,
                 index,
@@ -672,6 +781,13 @@ class FastSPACE(torch.nn.Module):
             features, h = self._node_update(layer, features, list(pooled))
 
         return self._heads(self._couple(features))
+
+    def _gate_factors(self, layer: int, gates: GateIndex, features, coords, sh):
+        weights = self.gate_weights[layer - 1]
+        mp = self.base.equivariant_message_passers[layer - 1]
+        atom_features = weights.atom_features(self._couple(mp.rmsnorm(features)))
+        tf32 = self.reduced_precision and sh.dtype == torch.float32
+        return GateFactors.apply(gates, weights, tf32, coords, sh, *atom_features)
 
     def _uncouple(self, features: List[torch.Tensor]) -> List[torch.Tensor]:
         """The features [N, 2l + 1, K_l] of the orders l in the compact basis,
@@ -792,6 +908,34 @@ class FastSPACE(torch.nn.Module):
         for name, f in llf.items():
             return_dict[f"{name}__llf"] = {l: t for l, t in enumerate(f)}  # noqa: E741
         return return_dict
+
+
+def _size_bucket(n: int) -> int:
+    return 64 * math.ceil(2 ** (math.ceil(16 * math.log2(n + 1)) / 16) / 64)
+
+
+def _reverse_pairs(centers, neighbors, shifts, pad: int) -> torch.Tensor:
+    """The position of the pair (j, i, -S) for each pair (i, j, S) of a full list,
+    followed by ``pad`` pairs that are their own reverse."""
+    n_pairs = len(centers)
+    padding = torch.arange(n_pairs, n_pairs + pad, device=centers.device)
+    if n_pairs == 0:
+        return padding
+    centers, neighbors, shifts = centers.long(), neighbors.long(), shifts.long()
+    n_atoms = int(torch.maximum(centers.max(), neighbors.max())) + 1
+    s_max = int(shifts.abs().max())
+    span = 2 * s_max + 1
+
+    def key(i, j, s):
+        a, b, c = (s + s_max).unbind(1)
+        return (((i * n_atoms + j) * span + a) * span + b) * span + c
+
+    keys, order = torch.sort(key(centers, neighbors, shifts))
+    wanted = key(neighbors, centers, -shifts)
+    slots = torch.searchsorted(keys, wanted).clamp(max=n_pairs - 1)
+    if not torch.equal(keys[slots], wanted):
+        raise ValueError("the edge gates need a full neighbor list")
+    return torch.cat([order[slots], padding])
 
 
 def _cutoff(values, cutoff, width: float):

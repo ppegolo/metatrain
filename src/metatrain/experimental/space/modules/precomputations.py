@@ -15,7 +15,7 @@ class Precomputer(torch.nn.Module):
 
     This includes spherical harmonics, radial basis functions (with the cutoff
     function, unless ``cutoff_after_mlp``, in which case it is returned separately,
-    for the first layer and for the following ones),
+    for the first layer and for the following ones, and that of the edge gates),
     and optionally adaptive cutoffs for neighbor selection.
     """
 
@@ -31,6 +31,7 @@ class Precomputer(torch.nn.Module):
         cutoff_after_mlp: bool = False,
         message_cutoff: Optional[float] = None,
         gaussians: int = 0,
+        edge_cutoff: Optional[float] = None,
     ):
         super().__init__()
         self.cutoff_after_mlp = cutoff_after_mlp
@@ -48,6 +49,8 @@ class Precomputer(torch.nn.Module):
                 )
         # cutoff of the layers after the first one
         self.message_r_cut = float(cutoff if message_cutoff is None else message_cutoff)
+        # cutoff of the edge gates
+        self.edge_r_cut = self.message_r_cut if edge_cutoff is None else edge_cutoff
 
         self.n_max_l, self.spliner = get_physical_basis_spliner(
             max_eigenvalue, cutoff, normalize=True
@@ -175,6 +178,9 @@ class Precomputer(torch.nn.Module):
             message_cutoff_multiplier = cutoff_func(
                 r, self.message_r_cut * torch.ones_like(r), self.cutoff_width
             )
+        edge_cutoff_multiplier = cutoff_func(
+            r, pair_cutoffs.clamp(max=self.edge_r_cut), self.cutoff_width
+        )
 
         return (
             center_indices,
@@ -185,6 +191,7 @@ class Precomputer(torch.nn.Module):
             radial_basis,
             cutoff_multiplier,
             message_cutoff_multiplier,
+            edge_cutoff_multiplier,
         )
 
 

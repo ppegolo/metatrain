@@ -152,6 +152,22 @@ def model_update_v9_v10(checkpoint: dict) -> None:
     checkpoint["model_data"]["model_hypers"]["inversion_equivariant"] = False
 
 
+def model_update_v10_v11(checkpoint: dict) -> None:
+    """
+    Update model checkpoint from version 10 to version 11.
+
+    Adds the ``edge_gates``, ``symmetric_edge_gates``, ``channels_per_edge_gate`` and
+    ``edge_cutoff`` hyperparameters, without edge gates, as before.
+
+    :param checkpoint: The checkpoint to update.
+    """
+    hypers = checkpoint["model_data"]["model_hypers"]
+    hypers["edge_gates"] = 0
+    hypers["symmetric_edge_gates"] = False
+    hypers["channels_per_edge_gate"] = 1
+    hypers["edge_cutoff"] = None
+
+
 #############################
 # TRAINER ###################
 #############################

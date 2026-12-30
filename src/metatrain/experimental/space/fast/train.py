@@ -905,12 +905,13 @@ class TrainingModel(torch.nn.Module):
             gaussians = gaussians * s.unsqueeze(1)
         # cutoff of the layers after the first one
         s = [s, _cutoff(r, pair_cutoffs.clamp(max=pc.message_r_cut), pc.cutoff_width)]
+        edge_cutoff = _cutoff(r, pair_cutoffs.clamp(max=pc.edge_r_cut), pc.cutoff_width)
         sh = spherical_harmonics(vectors, pc.spherical_harmonics.F, self.module.l_max)
         radial_basis = [
             torch.cat([p, gaussians], dim=1)
             for p in torch.split(phi, pc.n_max_l, dim=1)
         ]
-        return graph, sh, radial_basis, x, s
+        return graph, sh, radial_basis, x, s, edge_cutoff
 
     def _grids(self, device) -> List[Tuple[torch.Tensor, torch.Tensor]]:
         """For each l, the inputs of its radial MLPs at the table nodes and their
@@ -1035,9 +1036,17 @@ class TrainingModel(torch.nn.Module):
                 k: U.to(device=device, dtype=dtype) for k, U in bm.U_dict.items()
             }
         U_dict = bm.U_dict
-        graph, sh, radial_basis, x, s = self._edges(batch, positions, cells)
+        graph, sh, radial_basis, x, s, edge_cutoff = self._edges(
+            batch, positions, cells
+        )
         radial_layers = self._radial(radial_basis, x, s, partition, tables)
         E = len(graph.centers)
+        by_center = Segments(
+            graph.centers, graph.by_center, graph.center_pieces, graph.n_centers
+        )
+        by_neighbor = Segments(
+            graph.neighbors, graph.by_neighbor, graph.neighbor_pieces, graph.n_neighbors
+        )
         sh = [s * bm.initial_scaling for s in sh]
 
         # invariant message passing
@@ -1078,7 +1087,16 @@ class TrainingModel(torch.nn.Module):
             strict=True,
         ):
             features_in = features
-            features = mp.linear_in(mp.rmsnorm(features), U_dict)
+            normalized = mp.rmsnorm(features)
+            features = mp.linear_in(normalized, U_dict)
+            of_centers, of_neighbors = mp.edge_gates.atom_features(normalized, U_dict)
+            radial = mp.edge_gates(
+                radial,
+                [Gather.apply(f, by_center) for f in of_centers],
+                [Gather.apply(f, by_neighbor) for f in of_neighbors],
+                sh,
+                edge_cutoff,
+            )
             pooled = []
             for g, h in enumerate(features):
                 d = bm.padded_l_list[g] + 1

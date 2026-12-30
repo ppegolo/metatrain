@@ -251,6 +251,23 @@ class ModelHypers(TypedDict):
     ff_expansion_ratio: int = 2
     """Expansion ratio of the gated feed-forward blocks."""
 
+    edge_gates: int = 0
+    """Multiply the radial functions of the layers after the first one by factors that
+    depend on the features of the center and the neighbor and on their projections on
+    the direction of the edge, through an MLP of this width on every edge, starting at
+    one (0: none)."""
+
+    symmetric_edge_gates: bool = False
+    """Give an edge and its reverse the same factors in ``edge_gates``."""
+
+    channels_per_edge_gate: int = 1
+    """Number of consecutive channels multiplied by each factor of ``edge_gates``. It
+    must divide the number of channels of every angular order."""
+
+    edge_cutoff: Optional[float] = None
+    """Cutoff of the edge gates, beyond which the factors are one. None uses the cutoff
+    of the messages."""
+
     inversion_equivariant: bool = False
     """Make the model exactly equivariant under inversion, at the same cost: every
     channel group is split into two halves, and the weights are tied so that inverting
