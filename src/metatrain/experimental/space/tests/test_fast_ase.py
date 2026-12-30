@@ -7,6 +7,7 @@ from ase.stress import full_3x3_to_voigt_6_stress
 from metatomic.torch import ModelOutput, System
 
 from metatrain.experimental.space.fast.ase import SPACECalculator
+from metatrain.experimental.space.fast.model import FastSPACE
 from metatrain.scaler import Scaler
 from metatrain.utils.neighbor_lists import get_system_with_neighbor_lists
 from metatrain.utils.wrapper import MetatrainModel
@@ -142,3 +143,29 @@ def test_calculator_after_freeing_another(tmp_path):
     np.testing.assert_allclose(
         second.get_forces(), forces, atol=1e-4 * np.abs(forces).max(), rtol=0
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_calculator_shift_with_rounding(tmp_path, monkeypatch):
+    # energies of the atoms that change between calls, as those in float16 do
+    heads = FastSPACE._heads
+
+    def noisy_heads(self, features):
+        outputs = heads(self, features)
+        energy = outputs["energy"][0]
+        outputs["energy"][0] = energy + 0.01 * torch.randn_like(energy)
+        return outputs
+
+    monkeypatch.setattr(FastSPACE, "_heads", noisy_heads)
+    model = build_model(
+        torch.float64, seed=3, num_neighbors_adaptive=None, cutoff=4.0
+    ).eval()
+    wrapper = MetatrainModel(
+        core=model, additive_models=[], scaler=None, dataset_info=model.dataset_info
+    )
+    path = tmp_path / "model.ckpt"
+    torch.save(wrapper.get_checkpoint(), path)
+    options = {"compile": False, "cuda_graphs": False, "reduced_precision": False}
+    calculator = SPACECalculator(str(path), skin=0.5, make_fast_options=options)
+    calculator.get_forces(water_box(8, seed=1))
+    assert calculator._shift.abs().max() < 1e-6

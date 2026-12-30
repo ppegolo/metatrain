@@ -223,23 +223,27 @@ class SPACECalculator(Calculator):
         """Per-type scale and shift from the raw energies of the atoms to the ones of
         the full model (scaler and additive models included)."""
         positions = positions.detach().clone().requires_grad_(True)
-        # both from the same neighbor list, so that they only differ by the scaler and
-        # additive models
+        # both from the same call, so that they only differ by the scaler and additive
+        # models, and not by the rounding in float16, which changes between calls
         system = self._system(positions, types, cell, pbc)
         exact = vesin.metatomic.NeighborList(self.options, length_unit="angstrom")
         neighbors = exact.compute(system)
         system.add_neighbor_list(self.options, neighbors)
+        core_outputs: Dict[str, Any] = {}
+        hook = self.model.core.register_forward_hook(
+            lambda module, args, outputs: core_outputs.update(outputs)
+        )
         output = self.model(
             [system], {"energy": ModelOutput(sample_kind="atom", unit="eV")}
         )["energy"]
+        hook.remove()
         full = output.block().values.reshape(-1).detach().double()
         scales = torch.ones_like(full)
         if self.model.scaler is not None:
             ones = mts.ones_like(mts.detach(output))
             scaled = self.model.scaler.apply_scales([system], {"energy": ones})
             scales = scaled["energy"].block().values.reshape(-1).double()
-        batch = self._batch_of(neighbors.samples.values, types, cell)
-        raw = self._raw_energies(positions, batch).detach().double()
+        raw = core_outputs["energy"].block().values.reshape(-1).detach().double()
         n_types = int(types.max()) + 1
         scale = torch.ones(n_types, dtype=torch.float64, device=self.device)
         shift = torch.zeros(n_types, dtype=torch.float64, device=self.device)
