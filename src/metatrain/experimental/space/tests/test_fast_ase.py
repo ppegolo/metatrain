@@ -5,6 +5,7 @@ from ase.stress import full_3x3_to_voigt_6_stress
 from metatomic.torch import ModelOutput, System
 
 from metatrain.experimental.space.fast.ase import SPACECalculator
+from metatrain.scaler import Scaler
 from metatrain.utils.neighbor_lists import get_system_with_neighbor_lists
 from metatrain.utils.wrapper import MetatrainModel
 
@@ -71,3 +72,24 @@ def test_calculator_energy_forces_stress(tmp_path, cuda_graphs):
             atoms.get_stress(), stress, atol=1e-4 * np.abs(stress).max(), rtol=0
         )
     assert calculator.n_builds == 3
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_calculator_scaler_single_atom_of_a_type(tmp_path):
+    model = build_model(torch.float64, seed=3, num_neighbors_adaptive=None).eval()
+    scaler = Scaler(hypers={}, dataset_info=model.dataset_info).to(torch.float64)
+    for scales in (scaler.model.scales, scaler.model.per_target_scales):
+        scales["energy"].block().values[:] = 2.5
+    wrapper = MetatrainModel(
+        core=model, additive_models=[], scaler=scaler, dataset_info=model.dataset_info
+    ).eval()
+    path = tmp_path / "model.ckpt"
+    torch.save(wrapper.get_checkpoint(), path)
+    options = {"compile": False, "cuda_graphs": False, "reduced_precision": False}
+    atoms = water_box(1, seed=1)
+    atoms.calc = SPACECalculator(str(path), make_fast_options=options)
+    energy, forces, _ = reference(wrapper, atoms)
+    np.testing.assert_allclose(atoms.get_potential_energy(), energy, rtol=1e-5)
+    np.testing.assert_allclose(
+        atoms.get_forces(), forces, atol=1e-4 * np.abs(forces).max(), rtol=0
+    )

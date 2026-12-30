@@ -5,8 +5,9 @@ The neighbor list is computed on the GPU with a skin, and only rebuilt when an a
 moved by more than half the skin since the last build; in between, a step replays one
 CUDA graph that takes the positions to the energy and the forces, without building
 metatomic Systems or TensorMaps. The scaler and additive (composition) models of the
-checkpoint act on the energy of each atom as an affine function of its atomic type,
-fitted against the full model whenever the atomic types change. A model conditioned on
+checkpoint act on the energy of each atom as an affine function of its atomic type, with
+the scale of the scaler and the shift that gives the energies of the full model,
+computed whenever the atomic types change. A model conditioned on
 the total charge and spin multiplicity reads them from ``atoms.info`` (``charge`` and
 ``spin_multiplicity``, by default a neutral singlet). The stress of periodic systems is
 the virial (positions times the gradient of the energy with respect to them, plus the
@@ -15,6 +16,7 @@ same for the cell) divided by the volume.
 
 from typing import Any, Dict, Optional
 
+import metatensor.torch as mts
 import numpy as np
 import torch
 import vesin.metatomic
@@ -219,15 +221,15 @@ class SPACECalculator(Calculator):
         exact = vesin.metatomic.NeighborList(self.options, length_unit="angstrom")
         neighbors = exact.compute(system)
         system.add_neighbor_list(self.options, neighbors)
-        full = (
-            self.model(
-                [system], {"energy": ModelOutput(sample_kind="atom", unit="eV")}
-            )["energy"]
-            .block()
-            .values.reshape(-1)
-            .detach()
-            .double()
-        )
+        output = self.model(
+            [system], {"energy": ModelOutput(sample_kind="atom", unit="eV")}
+        )["energy"]
+        full = output.block().values.reshape(-1).detach().double()
+        scales = torch.ones_like(full)
+        if self.model.scaler is not None:
+            ones = mts.ones_like(mts.detach(output))
+            scaled = self.model.scaler.apply_scales([system], {"energy": ones})
+            scales = scaled["energy"].block().values.reshape(-1).double()
         batch = self._batch_of(neighbors.samples.values, types, cell)
         raw = self._raw_energies(positions, batch).detach().double()
         n_types = int(types.max()) + 1
@@ -235,11 +237,10 @@ class SPACECalculator(Calculator):
         shift = torch.zeros(n_types, dtype=torch.float64, device=self.device)
         for t in torch.unique(types).tolist():
             mask = types == t
-            A = torch.stack([raw[mask], torch.ones_like(raw[mask])], dim=1)
-            solution = torch.linalg.lstsq(A, full[mask].unsqueeze(1)).solution
-            scale[t], shift[t] = solution[0, 0], solution[1, 0]
-            residual = (A @ solution).squeeze(1) - full[mask]
-            error = residual.abs().max()
+            scale[t] = scales[mask][0]
+            shifts = full[mask] - scale[t] * raw[mask]
+            shift[t] = shifts.mean()
+            error = (shifts - shift[t]).abs().max()
             if error > 1e-4 * (1 + full[mask].abs().max()):
                 raise ValueError(
                     "the energies of the full model are not an affine function of the "
