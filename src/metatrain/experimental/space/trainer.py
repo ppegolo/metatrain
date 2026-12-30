@@ -62,6 +62,7 @@ from . import checkpoints
 from .documentation import ModelHypers, TrainerHypers
 from .model import SPACE
 from .modules.finetuning import apply_finetuning_strategy
+from .modules.parity import symmetrize_, symmetrize_gradients_
 from .utils import systems_to_batch
 
 
@@ -733,12 +734,18 @@ class Trainer(TrainerInterface[TrainerHypers, ModelHypers]):
                         grads, torch._utils._unflatten_dense_tensors(flat, grads)
                     )
 
+                base_model = space.gradient_model.module
+                if base_model.inversion_equivariant:
+                    symmetrize_gradients_(base_model)
                 if self.hypers["gradient_clipping"] is not None:
                     torch.nn.utils.clip_grad_norm_(
                         model.parameters(), self.hypers["gradient_clipping"]
                     )
                 optimizer.step()
                 lr_scheduler.step()
+                if base_model.inversion_equivariant:
+                    # removes the rounding differences between tied entries
+                    symmetrize_(base_model)
 
                 if self.hypers["ema_decay"] is not None:
                     with torch.no_grad():

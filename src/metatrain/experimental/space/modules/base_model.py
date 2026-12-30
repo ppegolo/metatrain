@@ -10,6 +10,7 @@ from .cg_coefficients import get_cg_coefficients
 from .cg_iterator import CGIterator, GatedFeedForward, NoFeedForward
 from .layers import Linear, ProductFeatures
 from .message_passing import EquivariantMessagePasser, InvariantMessagePasser
+from .parity import initialize_
 from .precomputations import Precomputer
 from .tensor_product import couple_features_all, uncouple_features_all
 
@@ -59,6 +60,7 @@ class BaseModel(torch.nn.Module):
         self.hypers = hypers
 
         self.mlp_head_num_layers = hypers["mlp_head_num_layers"]
+        self.inversion_equivariant = hypers["inversion_equivariant"]
         self.mlp_head_expansion_ratio = hypers["mlp_head_expansion_ratio"]
         self.register_buffer("initial_scaling", torch.tensor(hypers["initial_scaling"]))
 
@@ -196,8 +198,12 @@ class BaseModel(torch.nn.Module):
         self.heads = torch.nn.ModuleDict()
         self.product_features = torch.nn.ModuleDict()
         self.last_layers = torch.nn.ModuleDict()
+        # parity under inversion of every order of every output
+        self.output_parities: Dict[str, Dict[str, int]] = {}
         for target_name, target_info in dataset_info.targets.items():
             self._add_output(target_name, target_info)
+        if self.inversion_equivariant:
+            initialize_(self)
 
     def forward(
         self, batch: Dict[str, torch.Tensor]
@@ -379,6 +385,7 @@ class BaseModel(torch.nn.Module):
             self.heads[target_name] = torch.nn.Identity()
 
         if target_info.is_scalar:
+            self.output_parities[target_name] = {"0": 1}
             self.last_layers[target_name] = torch.nn.ModuleDict(
                 {
                     "0": Linear(
@@ -390,7 +397,12 @@ class BaseModel(torch.nn.Module):
             # here, we handle Cartesian targets
             # the conversion to Cartesian is performed in the metatensor wrapper
             # (model.py)
-            if len(target_info.layout.block().components) == 1:
+            rank = len(target_info.layout.block().components)
+            self.output_parities[target_name] = {
+                str(l): (-1) ** rank
+                for l in range(3)  # noqa: E741
+            }
+            if rank == 1:
                 # rank-1: treat as a spherical L=1 target
                 self.last_layers[target_name] = torch.nn.ModuleDict(
                     {
@@ -399,7 +411,7 @@ class BaseModel(torch.nn.Module):
                         )
                     }
                 )
-            elif len(target_info.layout.block().components) == 2:
+            elif rank == 2:
                 # rank-2: predict as 3 spherical components (l=0,1,2),
                 # converted to Cartesian in the metatensor wrapper (model.py)
                 num_props = len(target_info.layout.block().properties)
@@ -419,11 +431,13 @@ class BaseModel(torch.nn.Module):
                 )
         else:  # spherical equivariant
             irreps = []
+            self.output_parities[target_name] = {}
             for key in target_info.layout.keys:
                 key_values = key.values
                 l = int(key_values[0])  # noqa: E741
-                # s = int(key_values[1]) is ignored here
+                s = int(key_values[1])
                 irreps.append(l)
+                self.output_parities[target_name][str(l)] = s * (-1) ** l
                 # provide good error if the basis is not big enough
                 if l > 2 * self.l_max:
                     raise ValueError(
@@ -448,6 +462,8 @@ class BaseModel(torch.nn.Module):
                     for l in irreps  # noqa: E741
                 }
             )
+        if self.inversion_equivariant:
+            initialize_(self)
 
     def remove_output(self, target_name: str) -> None:
         """
@@ -465,6 +481,8 @@ class BaseModel(torch.nn.Module):
             del self.product_features[target_name]
         if target_name in self.last_layers:
             del self.last_layers[target_name]
+        if target_name in self.output_parities:
+            del self.output_parities[target_name]
 
 
 class GradientModel(torch.nn.Module):

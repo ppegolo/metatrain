@@ -7,6 +7,10 @@ from metatomic.torch.o3 import random_transformations
 
 from metatrain.experimental.space import SPACE
 from metatrain.experimental.space.modules.base_model import _make_k_max_l
+from metatrain.experimental.space.modules.parity import (
+    initialize_,
+    symmetrize_gradients_,
+)
 from metatrain.utils.data import DatasetInfo
 from metatrain.utils.data.target_info import (
     get_energy_target_info,
@@ -287,3 +291,146 @@ def test_spherical_target_above_l_max():
                 atol=atol,
                 rtol=0,
             )
+
+
+def test_inversion_equivariant():
+    """Check that with ``inversion_equivariant`` every output has the parity of its
+    target under inversion, also after a training step with projected gradients, and
+    that without it the energy is not invariant."""
+    hypers = _make_hypers()
+    hypers["num_gnn_layers"] = 2
+    hypers["gated_ff"] = True
+    hypers["system_conditioning"] = True
+    hypers["heads"] = {"energy": "mlp"}
+    hypers["mlp_head_num_layers"] = 2
+    # both parities, and orders above l_max = 2
+    irreps = [
+        {"o3_lambda": l, "o3_sigma": s, "num": 1}
+        for l, s in [(0, 1), (1, -1), (2, -1), (3, 1), (4, 1)]  # noqa: E741
+    ]
+    targets = {
+        "energy": get_energy_target_info("energy", {"unit": "eV"}),
+        "mtt::force": get_generic_target_info(
+            "mtt::force",
+            {
+                "quantity": "",
+                "unit": "",
+                "type": {"cartesian": {"rank": 1}},
+                "num_subtargets": 1,
+                "sample_kind": "atom",
+            },
+        ),
+        "mtt::stress": get_generic_target_info(
+            "mtt::stress",
+            {
+                "quantity": "",
+                "unit": "",
+                "type": {"cartesian": {"rank": 2}},
+                "num_subtargets": 1,
+                "sample_kind": "system",
+            },
+        ),
+        "mtt::spherical": get_generic_target_info(
+            "mtt::spherical",
+            {
+                "quantity": "",
+                "unit": "",
+                "sample_kind": "atom",
+                "num_subtargets": 1,
+                "type": {"spherical": {"irreps": irreps}},
+            },
+        ),
+    }
+    dataset_info = DatasetInfo(
+        length_unit="Angstrom", atomic_types=[1, 6, 8], targets=targets
+    )
+
+    torch.manual_seed(0)
+    positions = 1.5 * torch.randn(6, 3, dtype=torch.float64)
+    types = torch.tensor([6, 1, 8, 6, 1, 1])
+    cell = torch.tensor(
+        [[4.0, 0.3, 0.0], [0.2, 4.5, 0.1], [0.0, 0.4, 5.0]], dtype=torch.float64
+    )
+
+    def outputs_and_forces(model, sign):
+        system = System(
+            types=types,
+            positions=(sign * positions).requires_grad_(True),
+            cell=cell,
+            pbc=torch.tensor([True, True, True]),
+        )
+        system = get_system_with_neighbor_lists(
+            system, model.requested_neighbor_lists()
+        )
+        outputs = model(
+            [system],
+            {name: ModelOutput(sample_kind="system") for name in targets}
+            | {"mtt::force": ModelOutput(sample_kind="atom")}
+            | {"mtt::spherical": ModelOutput(sample_kind="atom")},
+        )
+        energy = outputs["energy"].block().values.sum()
+        (forces,) = torch.autograd.grad(-energy, system.positions, create_graph=True)
+        return outputs, forces
+
+    def check(model):
+        outputs, forces = outputs_and_forces(model, 1.0)
+        inverted, inverted_forces = outputs_and_forces(model, -1.0)
+        pairs = [(inverted_forces, -forces)]
+        pairs.append(
+            (inverted["energy"].block().values, outputs["energy"].block().values)
+        )
+        pairs.append(
+            (
+                inverted["mtt::force"].block().values,
+                -outputs["mtt::force"].block().values,
+            )
+        )
+        pairs.append(
+            (
+                inverted["mtt::stress"].block().values,
+                outputs["mtt::stress"].block().values,
+            )
+        )
+        for irrep in irreps:
+            key = {"o3_lambda": irrep["o3_lambda"], "o3_sigma": irrep["o3_sigma"]}
+            parity = irrep["o3_sigma"] * (-1) ** irrep["o3_lambda"]
+            pairs.append(
+                (
+                    inverted["mtt::spherical"].block(key).values,
+                    parity * outputs["mtt::spherical"].block(key).values,
+                )
+            )
+        for actual, expected in pairs:
+            assert float(expected.detach().abs().max()) > 1e-6
+            torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-10)
+        return outputs
+
+    hypers["inversion_equivariant"] = False
+    model = SPACE(hypers, dataset_info).to(torch.float64)
+    outputs, _ = outputs_and_forces(model, 1.0)
+    inverted, _ = outputs_and_forces(model, -1.0)
+    assert not torch.allclose(
+        inverted["energy"].block().values, outputs["energy"].block().values
+    )
+
+    hypers["inversion_equivariant"] = True
+    model = SPACE(hypers, dataset_info).to(torch.float64)
+    base_model = model.gradient_model.module
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(0.1 * torch.randn_like(p))
+    initialize_(base_model)
+    outputs = check(model)
+
+    loss = sum(
+        block.values.square().sum()
+        for tensor in outputs.values()
+        for block in tensor.blocks()
+    )
+    loss.backward()
+    symmetrize_gradients_(base_model)
+    with torch.no_grad():
+        for p in model.parameters():
+            if p.grad is not None:
+                p.sub_(0.1 * p.grad / p.grad.norm().clamp(min=1e-12))
+    check(model)

@@ -251,6 +251,14 @@ class ModelHypers(TypedDict):
     ff_expansion_ratio: int = 2
     """Expansion ratio of the gated feed-forward blocks."""
 
+    inversion_equivariant: bool = False
+    """Make the model exactly equivariant under inversion, at the same cost: every
+    channel group is split into two halves, and the weights are tied so that inverting
+    a structure swaps the halves (an even and an odd part, in the basis of their sums
+    and differences). The tied channel-mixing layers have half as many free
+    parameters. Without it, the odd orders of the features are axial, and the model is
+    only equivariant under proper rotations."""
+
     heads: dict[str, Literal["linear", "mlp"]] = {}
     """Heads to use in the model, with options being "linear" or "mlp"."""
 

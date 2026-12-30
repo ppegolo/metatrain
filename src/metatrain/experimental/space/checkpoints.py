@@ -141,6 +141,17 @@ def model_update_v8_v9(checkpoint: dict) -> None:
     hypers["ff_expansion_ratio"] = 2
 
 
+def model_update_v9_v10(checkpoint: dict) -> None:
+    """
+    Update model checkpoint from version 9 to version 10.
+
+    Adds the ``inversion_equivariant`` hyperparameter, off, as before.
+
+    :param checkpoint: The checkpoint to update.
+    """
+    checkpoint["model_data"]["model_hypers"]["inversion_equivariant"] = False
+
+
 #############################
 # TRAINER ###################
 #############################
