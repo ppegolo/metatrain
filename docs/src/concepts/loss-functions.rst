@@ -232,7 +232,7 @@ An :ref:`arch-llpr` ensemble can be further trained to improve its uncertainty q
 This is done by using the :py:class:`metatrain.utils.loss.TensorMapEnsembleLoss` function, which implements strictly proper scoring rules for probabilistic regression.
 
 Two of the available losses assume a Gaussian predictive distribution and operate only on the ensemble-predicted mean :math:`\mu` and standard deviation :math:`\sigma`.
-The third option, the empirical CRPS, uses the full ensemble of predictions and does not rely on any parametric assumption.
+The other two, the empirical CRPS and its scaled version, use the full ensemble of predictions and do not rely on any parametric assumption.
 
 - The Gaussian Negative Log-Likelihood (NLL) loss maximizes the likelihood of the observed data under a Gaussian predictive model.
   It encourages sharp predictions and is statistically optimal when the residual noise is well described by a Gaussian distribution.
@@ -292,10 +292,31 @@ The third option, the empirical CRPS, uses the full ensemble of predictions and 
           type: empirical_crps_ensemble
 
 
-In practice, all three scoring rules encourage calibrated uncertainty estimates, but with different characteristics.
+- The scaled CRPS (`Bolin and Wallin, 2023 <https://doi.org/10.1214/22-STS864>`_) is a locally scale-invariant version of the empirical CRPS.
+  With :math:`\Delta = \frac{1}{M^2} \sum_{j=1}^M \sum_{k=1}^M |x_j - x_k|`, it is given by
+
+  .. math::
+
+        \mathrm{SCRPS}(\{x_j\}, y)
+        = \frac{1}{M \Delta} \sum_{j=1}^M |x_j - y| + \frac{1}{2} \log \Delta.
+
+  The empirical CRPS has the units of the target, so the samples with the largest uncertainties dominate it.
+  The scaled CRPS gives a similar weight to all samples, which is useful when the uncertainties span several orders of magnitude.
+
+  YAML configuration:
+
+  .. code-block:: yaml
+
+      loss:
+        mtt::target_name:
+          type: scaled_crps_ensemble
+
+
+In practice, all four scoring rules encourage calibrated uncertainty estimates, but with different characteristics.
 The Gaussian NLL is quadratic in the residual and therefore more sensitive to large deviations.
 The analytical Gaussian CRPS grows linearly with the residual and often yields smoother behaviour when the residual distribution departs from strict Gaussianity.
 The empirical CRPS is fully non-parametric and can in principle capture skewness, multimodality, or other non-Gaussian features present in the ensemble predictions.
+The same holds for the scaled CRPS, which measures the errors relative to the spread of the ensemble.
 
 
 .. _field-mse:

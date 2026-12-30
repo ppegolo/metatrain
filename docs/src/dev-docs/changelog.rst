@@ -33,6 +33,9 @@ Fixed
 Added
 #####
 
+- Added the ``scaled_crps_ensemble`` loss to train LLPR ensembles, a locally
+  scale-invariant version of the empirical CRPS.
+
 Changed
 #######
 

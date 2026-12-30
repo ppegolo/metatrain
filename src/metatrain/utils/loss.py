@@ -918,6 +918,73 @@ class EmpiricalCRPSLoss(torch.nn.Module):
             raise ValueError(self.reduction + " is not valid")
 
 
+class ScaledCRPSLoss(torch.nn.Module):
+    r"""
+    Scaled CRPS loss for ensemble predictions.
+
+    This is the locally scale-invariant version of the empirical CRPS proposed by
+    `Bolin and Wallin <https://doi.org/10.1214/22-STS864>`_, with the sign changed so
+    that lower is better. For ensemble predictions :math:`\{Y_i\}_{i=1}^M` and an
+    observation :math:`z`,
+
+    .. math::
+
+        \text{SCRPS}(F_M, z) =
+        \frac{1}{M \Delta} \sum_{i=1}^M |Y_i - z| + \frac{1}{2} \log \Delta,
+        \qquad
+        \Delta = \frac{1}{M^2} \sum_{i,j} |Y_i - Y_j|
+
+    :param reduction: 'none', 'mean', or 'sum'.
+    """
+
+    def __init__(self, reduction: str = "mean"):
+        super().__init__()
+        self.reduction = reduction
+
+    def forward(
+        self,
+        ensemble: torch.Tensor,
+        target: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Compute the scaled CRPS loss.
+
+        :param ensemble: Ensemble predictions, shape (B, M).
+        :param target: Target values, shape (B,).
+        :return: Value of the loss.
+        """
+        if ensemble.dim() != 2:
+            raise ValueError(
+                f"ScaledCRPSLoss expects ensemble with shape (B, M), "
+                f"got {ensemble.shape}"
+            )
+        if target.dim() != 1 or target.shape[0] != ensemble.shape[0]:
+            raise ValueError(
+                f"ScaledCRPSLoss expects target with shape (B,), "
+                f"got {target.shape} for ensemble batch {ensemble.shape[0]}"
+            )
+
+        # mean |Y_i - z| over ensemble members
+        error = (ensemble - target.unsqueeze(1)).abs().mean(dim=1)
+
+        # mean |Y_i - Y_j| over all pairs (i, j), from the sorted members
+        n_ens = ensemble.shape[1]
+        rank = torch.arange(1, n_ens + 1, device=ensemble.device)
+        ordered = ensemble.sort(dim=1).values
+        spread = 2.0 * (ordered * (2 * rank - n_ens - 1)).sum(dim=1) / n_ens**2
+
+        scrps = error / spread + 0.5 * torch.log(spread)
+
+        if self.reduction == "mean":
+            return scrps.mean()
+        elif self.reduction == "sum":
+            return scrps.sum()
+        elif self.reduction == "none":
+            return scrps
+        else:
+            raise ValueError(self.reduction + " is not valid")
+
+
 class TensorMapGaussianNLLLoss(TensorMapEnsembleLoss):
     """
     Gaussian negative log-likelihood loss for :py:class:`TensorMap` entries.
@@ -1043,6 +1110,27 @@ class TensorMapEmpiricalCRPSLoss(TensorMapEnsembleLoss):
             y_target_blocks.append(block_targ.values.reshape(-1))
 
         return self.torch_loss(torch.cat(y_ensemble_blocks), torch.cat(y_target_blocks))
+
+
+class TensorMapScaledCRPSLoss(TensorMapEmpiricalCRPSLoss):
+    """
+    Scaled CRPS loss for :py:class:`TensorMap` entries.
+
+    :param name: key in the predictions/targets dict.
+    :param gradient: optional gradient field name.
+    :param weight: weight of the loss contribution in the final aggregation.
+    :param reduction: reduction mode for torch loss.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        gradient: Optional[str],
+        weight: float,
+        reduction: str,
+    ):
+        super().__init__(name, gradient, weight, reduction)
+        self.torch_loss = ScaledCRPSLoss(reduction=reduction)
 
 
 # --- aggregator -----------------------------------------------------------------------
@@ -1403,6 +1491,7 @@ class LossType(Enum):
     GAUSSIAN_NLL = ("gaussian_nll_ensemble", TensorMapGaussianNLLLoss)
     GAUSSIAN_CRPS = ("gaussian_crps_ensemble", TensorMapGaussianCRPSLoss)
     EMPIRICAL_CRPS = ("empirical_crps_ensemble", TensorMapEmpiricalCRPSLoss)
+    SCALED_CRPS = ("scaled_crps_ensemble", TensorMapScaledCRPSLoss)
     FIELD_MSE = ("field_mse", FieldMSELoss)
 
     def __init__(self, key: str, cls: Type[LossInterface]) -> None:

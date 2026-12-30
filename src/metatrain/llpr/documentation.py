@@ -91,7 +91,7 @@ class TrainerHypers(TypedDict):
     """This section describes the loss function to be used during LLPR ensemble
     weight training. We strongly suggest only using ensemble-specific loss functions,
     i.e. one of "gaussian_nll_ensemble", "gaussian_crps_ensemble",
-    "empirical_crps_ensemble".
+    "empirical_crps_ensemble", "scaled_crps_ensemble".
     Please refer to the :ref:`loss-functions` documentation for more details of the rest
     of the hypers."""
 

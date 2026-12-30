@@ -12,6 +12,7 @@ from metatrain.utils.loss import (
     GaussianCRPSLoss,
     LossAggregator,
     LossType,
+    ScaledCRPSLoss,
     TensorMapEmpiricalCRPSLoss,
     TensorMapGaussianCRPSLoss,
     TensorMapGaussianNLLLoss,
@@ -21,6 +22,7 @@ from metatrain.utils.loss import (
     TensorMapMaskedMAELoss,
     TensorMapMaskedMSELoss,
     TensorMapMSELoss,
+    TensorMapScaledCRPSLoss,
     create_loss,
 )
 
@@ -662,6 +664,39 @@ def test_gaussian_crps_loss_variance_clamping():
     assert torch.isfinite(result).all()
 
 
+def test_scaled_crps_loss_definition():
+    """Test ScaledCRPSLoss against its definition as a sum over pairs of members."""
+    generator = torch.Generator().manual_seed(0)
+    ensemble = torch.randn(5, 8, dtype=torch.float64, generator=generator)
+    target = torch.randn(5, dtype=torch.float64, generator=generator)
+
+    error = (ensemble - target[:, None]).abs().mean(dim=1)
+    spread = (ensemble[:, :, None] - ensemble[:, None, :]).abs().mean(dim=(1, 2))
+    expected = error / spread + 0.5 * torch.log(spread)
+
+    for reduction, value in [
+        ("none", expected),
+        ("mean", expected.mean()),
+        ("sum", expected.sum()),
+    ]:
+        loss = ScaledCRPSLoss(reduction=reduction)(ensemble, target)
+        torch.testing.assert_close(loss, value)
+
+
+def test_scaled_crps_loss_scale_invariance():
+    """Changing the units of ensemble and target only shifts ScaledCRPSLoss by a
+    constant."""
+    generator = torch.Generator().manual_seed(0)
+    ensemble = torch.randn(5, 8, dtype=torch.float64, generator=generator)
+    target = torch.randn(5, dtype=torch.float64, generator=generator)
+    loss_fn = ScaledCRPSLoss(reduction="none")
+
+    torch.testing.assert_close(
+        loss_fn(100.0 * ensemble, 100.0 * target),
+        loss_fn(ensemble, target) + 0.5 * math.log(100.0),
+    )
+
+
 @pytest.fixture
 def ensemble_tensor_maps():
     """Create tensor maps for ensemble loss testing."""
@@ -755,7 +790,12 @@ def spherical_ensemble_tensor_maps():
 
 @pytest.mark.parametrize(
     "loss_class",
-    [TensorMapGaussianNLLLoss, TensorMapGaussianCRPSLoss, TensorMapEmpiricalCRPSLoss],
+    [
+        TensorMapGaussianNLLLoss,
+        TensorMapGaussianCRPSLoss,
+        TensorMapEmpiricalCRPSLoss,
+        TensorMapScaledCRPSLoss,
+    ],
 )
 def test_ensemble_losses_with_components(loss_class, spherical_ensemble_tensor_maps):
     """Ensemble losses must also work for targets that have components and
