@@ -3,6 +3,7 @@ import torch
 from metatensor.torch import Labels, TensorBlock, TensorMap
 from metatensor.torch.learn import nn
 from spex.spherical_expansion import SphericalExpansion
+from spex.utils import compute_distance
 
 
 class SoapPowerSpectrum(nn.Module):
@@ -52,6 +53,9 @@ class SoapPowerSpectrum(nn.Module):
         )
         self.shape = sum(self.n_per_l[ell] ** 2 * n_species**2 for ell in l_to_treat)
         self.legacy = "Orthogonal" in species
+
+        # number of components times radial channels for each angular channel
+        self.sizes = [(2 * ell + 1) * self.n_per_l[ell] for ell in l_to_treat]
 
         # Cache Labels for TensorMap construction (avoid per-forward allocations)
         self.register_buffer(
@@ -123,18 +127,43 @@ class SoapPowerSpectrum(nn.Module):
         # structures: [center]
         # centers: [center]
 
-        spherical_expansion = self.calculator.forward(R_ij, i, j, species)
+        distances = compute_distance(R_ij)
+        cutoff = self.calculator.cutoff_fn(distances).unsqueeze(1)
+        radial = self.calculator.radial(distances)
+        angular = self.calculator.angular(R_ij)
+
+        # The species embedding is linear, so it is applied after summing the
+        # neighbors of each species, which are far fewer than the pairs.
+        unique_species, species_index = torch.unique(species, return_inverse=True)
+        n_centers, n_species = species.shape[0], unique_species.shape[0]
+        center_and_species = i * n_species + species_index[j]
+        expansion = torch.concatenate(
+            [
+                torch.zeros(
+                    (n_centers * n_species, self.sizes[ell]),
+                    dtype=r.dtype,
+                    device=r.device,
+                ).index_add_(
+                    0,
+                    center_and_species,
+                    (angular[ell].unsqueeze(2) * (r * cutoff).unsqueeze(1)).flatten(1),
+                )
+                for ell, r in enumerate(radial)
+            ],
+            dim=1,
+        )  # [(center, species), (l, m, n)]
+        expansion = torch.einsum(
+            "sax,ac->sxc",
+            expansion.reshape(n_centers, n_species, expansion.shape[1]),
+            self.calculator.species(unique_species).to(expansion.dtype),
+        )  # [center, (l, m, n), species channel]
 
         blocks_from_single_l: list[torch.Tensor] = []
-        for tensor in spherical_expansion:
+        for ell, tensor in enumerate(expansion.split(self.sizes, dim=1)):
             tensor = tensor.reshape(
-                tensor.shape[0], tensor.shape[1], tensor.shape[2] * tensor.shape[3]
+                n_centers, 2 * ell + 1, self.n_per_l[ell] * tensor.shape[2]
             )
-            n_prop = int(tensor.shape[-1] ** 2)
-            values = torch.einsum("smn,smN->snN", tensor, tensor).reshape(
-                tensor.shape[0], n_prop
-            )
-            blocks_from_single_l.append(values)
+            blocks_from_single_l.append((tensor.transpose(1, 2) @ tensor).flatten(1))
 
         output_tensor = torch.concatenate(blocks_from_single_l, dim=1)
 

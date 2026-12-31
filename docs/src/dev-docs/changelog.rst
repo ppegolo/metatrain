@@ -36,6 +36,10 @@ Added
 Changed
 #######
 
+- SOAP-BPNN is faster and uses less memory for large systems and batches: the
+  neighbors are summed for each species before the species embedding is applied.
+  Results and checkpoints are unchanged.
+
 Removed
 #######
 
