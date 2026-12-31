@@ -143,11 +143,11 @@ def concatenate_structures(
         species, cells, and cell shifts.
     """
     positions = []
-    centers = []
-    neighbors = []
+    neighbor_lists = []
     species = []
-    cell_shifts = []
     cells = []
+    first_atoms: List[int] = []
+    n_pairs: List[int] = []
     node_counter = 0
 
     for system in systems:
@@ -155,23 +155,30 @@ def concatenate_structures(
         species.append(system.types)
 
         assert len(system.known_neighbor_lists()) >= 1, "no neighbor list found"
-        neighbor_list = system.get_neighbor_list(neighbor_list_options)
-        nl_values = neighbor_list.samples.values
-
-        centers.append(nl_values[:, 0] + node_counter)
-        neighbors.append(nl_values[:, 1] + node_counter)
-        cell_shifts.append(nl_values[:, 2:])
+        nl_values = system.get_neighbor_list(neighbor_list_options).samples.values
+        neighbor_lists.append(nl_values)
+        first_atoms.append(node_counter)
+        n_pairs.append(nl_values.shape[0])
 
         cells.append(system.cell)
 
         node_counter += len(system.positions)
 
     positions = torch.cat(positions)
-    centers = torch.cat(centers)
-    neighbors = torch.cat(neighbors)
+    neighbor_lists = torch.cat(neighbor_lists)
     species = torch.cat(species)
     cells = torch.stack(cells)
-    cell_shifts = torch.cat(cell_shifts)
+
+    first_atom_of_pair = torch.repeat_interleave(
+        torch.tensor(
+            first_atoms, dtype=neighbor_lists.dtype, device=neighbor_lists.device
+        ),
+        torch.tensor(n_pairs, device=neighbor_lists.device),
+        output_size=neighbor_lists.shape[0],
+    )
+    centers = neighbor_lists[:, 0] + first_atom_of_pair
+    neighbors = neighbor_lists[:, 1] + first_atom_of_pair
+    cell_shifts = neighbor_lists[:, 2:]
 
     return (
         positions,
