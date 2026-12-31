@@ -2,7 +2,35 @@ import sphericart.torch  # noqa: F401 (registers the TorchScript ops used by spe
 import torch
 from metatensor.torch import Labels, TensorBlock, TensorMap
 from metatensor.torch.learn import nn
+from spex.angular import SphericalHarmonics
 from spex.spherical_expansion import SphericalExpansion
+
+
+class ExportableSphericalHarmonics(SphericalHarmonics):
+    """Spherical harmonics with correct forces when exported to a C++ program.
+
+    ``sphericart`` registers the derivatives of its operators from Python, so they are
+    missing when a scripted model runs without it. The scripted version therefore only
+    provides the values and first derivatives of the harmonics.
+    """
+
+    def forward(self, R: torch.Tensor) -> list[torch.Tensor]:
+        """
+        :param R: Input vectors of shape ``[pair, 3]``.
+        :return: Spherical harmonics, one tensor of shape ``[pair, 2 * l + 1]`` for
+            each ``l``.
+        """
+        if torch.jit.is_scripting():
+            values, gradients = (
+                torch.ops.sphericart_torch.spherical_harmonics_with_gradients(
+                    R.detach(), self.max_angular
+                )
+            )
+            displacements = (R - R.detach()).unsqueeze(2)
+            expansion = values + (displacements * gradients).sum(dim=1)
+        else:
+            expansion = self.sph.compute(R)
+        return expansion.split(self.m_per_l, dim=-1)
 
 
 class SoapPowerSpectrum(nn.Module):
@@ -41,6 +69,8 @@ class SoapPowerSpectrum(nn.Module):
         }
 
         self.calculator = SphericalExpansion(**self.spec)
+        if angular == "SphericalHarmonics":
+            self.calculator.angular = ExportableSphericalHarmonics(max_angular)
 
         l_to_treat = list(range(self.calculator.max_angular + 1))
         self.n_per_l = self.calculator.radial.n_per_l

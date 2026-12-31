@@ -29,6 +29,9 @@ Fixed
 
 - Per-atom targets with "::" in the name are written with "__" in XYZ files to
   avoid reading problems (#1382).
+- Exported SOAP-BPNN models give the correct forces and stresses in programs that do
+  not import the Python package of ``sphericart``, such as LAMMPS. The angular part of
+  the derivatives was missing. Models must be exported again to pick up the fix.
 
 Added
 #####
